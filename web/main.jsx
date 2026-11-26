@@ -1,10 +1,13 @@
 
 import React,{useEffect,useState} from 'react';
 import{createRoot}from'react-dom/client';
-import{Folder,FileText,Printer,Settings,Activity,Sparkles,LogOut,RefreshCw,AlertTriangle,CheckCircle2,Thermometer,Clock,Timer,Layers,Plus,Trash2,Bell,ShieldCheck,WifiOff,PackageCheck,CheckCheck,Search,Calendar,Filter,XCircle,TrendingUp,ExternalLink,Wifi,Globe,Radio,Server,Terminal,Play,Pause,Square,Flame,RotateCcw,RotateCw,Send,X,Home,ShieldAlert,Sliders,Sun,Moon,Move,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,ChevronUp,ChevronDown,Wind,Gauge,Compass,Zap,Key,Lock,Copy,Check,Cpu,HardDrive,Users,UserPlus,Eye,Shield,Mail,LayoutGrid,CircleCheckBig,TriangleAlert,Settings2,Video,VideoOff,Maximize2,Image as ImageIcon}from'lucide-react';
+import{Folder,FileText,Printer,Settings,Activity,Sparkles,LogOut,RefreshCw,AlertTriangle,CheckCircle2,Thermometer,Clock,Timer,Layers,Plus,Trash2,Bell,ShieldCheck,WifiOff,PackageCheck,CheckCheck,Search,Calendar,Filter,XCircle,TrendingUp,ExternalLink,Wifi,Globe,Radio,Server,Terminal,Play,Pause,Square,Flame,RotateCcw,RotateCw,Send,X,Home,ShieldAlert,Sliders,Sun,Moon,Move,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,ChevronUp,ChevronDown,Wind,Gauge,Compass,Zap,Key,Lock,Copy,Check,Cpu,HardDrive,Users,UserPlus,Eye,Shield,Mail,LayoutGrid,CircleCheckBig,TriangleAlert,Settings2,Video,VideoOff,Maximize2,Image as ImageIcon,Wrench,Radar,IdCard}from'lucide-react';
 import './style.css';
 import './monitor.css';
 import './theme.css';
+import './features.css';
+import {api} from './api.js';
+import {MaintenancePage,StressTestModal,AddPrintersPage,reportClientError} from './features.jsx';
 
 function BrandMark(){
  return <svg className="brandMark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -51,14 +54,6 @@ async function subscribeToWebPush(sendTest = true) {
   return sub;
 }
 
-const api=async(url,options={})=>{
- let r;
- try{r=await fetch('/api'+url,{credentials:'same-origin',headers:{'content-type':'application/json'},...options});}
- catch{const e=Error('Could not reach the farm server. Check your connection and try again.');e.status=0;throw e}
- const data=await r.json().catch(()=>({}));
- if(!r.ok){const e=Error(data.error||(r.status===524||r.status===504?'The server took too long to respond. The command may still have run, so check the printer status.':`Request failed (HTTP ${r.status})`));e.status=r.status;throw e}
- return data;
-};
 const fmtDuration=n=>{if(n==null)return'—';const s=Math.max(0,Math.round(n)),h=Math.floor(s/3600),m=Math.floor((s%3600)/60),remS=s%60;if(h>0)return `${h}h ${m}m`;if(m>0)return `${m}m ${remS}s`;return `${remS}s`;};
 const MM_PER_GRAM=335; // 1.75 mm PLA: 1 kg spool is about 335 m
 const filamentGrams=mm=>Math.max(0,Number(mm)||0)/MM_PER_GRAM;
@@ -146,6 +141,8 @@ const formatCompletedTime=iso=>{
 };
 
 function Login({done,theme,toggleTheme}){
+ const [mode,setMode]=useState('signin');
+ const [name,setName]=useState('');
  const [email,setEmail]=useState('');
  const [password,setPassword]=useState('');
  const [error,setError]=useState('');
@@ -163,8 +160,10 @@ function Login({done,theme,toggleTheme}){
   setLoading(true);
   setError('');
   try{
-   const response=await api('/login',{method:'POST',body:JSON.stringify({email:email.trim(),password})});
-   done(response.user);
+   const response=mode==='signup'
+    ?await api('/signup',{method:'POST',body:JSON.stringify({name:name.trim(),email:email.trim(),password})})
+    :await api('/login',{method:'POST',body:JSON.stringify({email:email.trim(),password})});
+   done(response.user,mode==='signup');
   }catch(error){
    setError(error.message);
   }finally{
@@ -178,14 +177,18 @@ function Login({done,theme,toggleTheme}){
     <span><span className="logoIconBox" style={{width:32,height:32}}><BrandMark/></span> Neptune Farm</span>
     <button className="iconButton" type="button" onClick={toggleTheme} aria-label={theme==='dark'?'Use light mode':'Use dark mode'}>{theme==='dark'?<Sun size={17}/>:<Moon size={17}/>}</button>
    </div>
-   <h1>Sign in</h1>
-   <p>Monitor your printers and production.</p>
+   <h1>{mode==='signup'?'Create your account':'Sign in'}</h1>
+   <p>{mode==='signup'?'You get a farm ID, then the farm finds the printers on your network.':'Monitor your printers and production.'}</p>
+   {mode==='signup'&&<><label htmlFor="farm-signup-name">Your name</label>
+   <input id="farm-signup-name" autoComplete="name" value={name} onChange={e=>setName(e.target.value)}/></>}
    <label htmlFor="farm-login-email">Email address</label>
    <input id="farm-login-email" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required/>
    <label htmlFor="farm-login-password">Password</label>
-   <input id="farm-login-password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/>
+   <input id="farm-login-password" type="password" autoComplete={mode==='signup'?'new-password':'current-password'} minLength={mode==='signup'?8:undefined} value={password} onChange={e=>setPassword(e.target.value)} required/>
+   {mode==='signup'&&<p className="signupNote">At least 8 characters.</p>}
    {error && <div className="error" role="alert">{error}</div>}
-   <button className="primary full" disabled={loading}>{loading?'Signing in…':'Sign in'}</button>
+   <button className="primary full" disabled={loading}>{loading?(mode==='signup'?'Creating account…':'Signing in…'):(mode==='signup'?'Create account':'Sign in')}</button>
+   {sys?.canSignup&&<p className="signupSwitch">{mode==='signup'?'Already have an account?':'New to this farm?'}<button type="button" onClick={()=>{setMode(m=>m==='signup'?'signin':'signup');setError('')}}>{mode==='signup'?'Sign in':'Create an account'}</button></p>}
    <div className="loginAccess">
     <span>{isLocal?<Wifi size={14}/>:<Globe size={14}/>} {isLocal?'Local LAN':'Remote access'}</span>
     {alternativeUrl && <a href={alternativeUrl}>{isLocal?'Switch to Remote':'Switch to LAN'}</a>}
@@ -194,7 +197,7 @@ function Login({done,theme,toggleTheme}){
  </main>;
 }
 
-function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,onFirmwareRestart,isAdmin=true}){
+function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,onFirmwareRestart,onStressTest,isAdmin=true}){
  const [showMore, setShowMore] = useState(false);
  const s=p.status||'connecting';
  const printerUrl=p.host?`http://${p.host}${p.port&&p.port!==80?':'+p.port:''}`:null;
@@ -598,6 +601,12 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
        <span>{isLocal?'Control':'Remote control'}</span>
       </button>
      )}
+     {isAdmin&&p.enabled&&onStressTest&&(
+      <button className="fleetBtn stress" onClick={()=>onStressTest(p)} title={p.stressTestRunning?'Stress test running: open progress':'Test X/Y/Z movement, heaters and bed level'}>
+       <Activity size={13}/>
+       <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
+      </button>
+     )}
      {p.enabled&&p.camera?.available&&(
       <button className="fleetBtn camera" onClick={()=>onOpenControl(p,'camera')} title={`Live camera for ${p.name}`}>
        <Video size={13}/>
@@ -724,6 +733,12 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
        >
         <Sliders size={13}/>
         <span>{isLocal?'Control':'Remote control'}</span>
+       </button>
+      )}
+      {isAdmin&&p.enabled&&onStressTest&&(
+       <button className="fleetBtn stress" onClick={()=>onStressTest(p)} title={p.stressTestRunning?'Stress test running: open progress':'Test X/Y/Z movement, heaters and bed level'}>
+        <Activity size={13}/>
+        <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
        </button>
       )}
       {p.enabled&&p.camera?.available&&(
@@ -1603,9 +1618,9 @@ function UsersManager({printers = [], currentUser}){
          </td>
          <td role="cell" style={{padding:'12px 14px',color:'var(--farm-muted)'}}>{u.name || '—'}</td>
          <td role="cell" style={{padding:'12px 14px'}}>
-          <span className={'roleBadge ' + (u.role === 'admin' ? 'admin' : 'guest')}>
+          <span className={'roleBadge ' + (u.role === 'admin' ? 'admin' : u.role === 'member' ? 'member' : 'guest')}>
            {u.role === 'admin' ? <ShieldCheck size={12}/> : <Eye size={12}/>}
-           {u.role === 'admin' ? 'Admin' : 'Guest (View Only)'}
+           {u.role === 'admin' ? 'Admin' : u.role === 'member' ? 'Member (own printers)' : 'Guest (View Only)'}
           </span>
          </td>
          <td role="cell" className="settingsUserPrinters" style={{padding:'12px 14px',color:'#94a3b8',fontSize:'12px'}}>
@@ -3823,6 +3838,15 @@ function App(){
  const[showSetupGuideModal,setShowSetupGuideModal]=useState(false);
  const[showConnectionModal,setShowConnectionModal]=useState(false);
  const[showUsersModal,setShowUsersModal]=useState(false);
+ const[stressPrinter,setStressPrinter]=useState(null);
+ // Dashboard errors go to the maintenance log
+ useEffect(()=>{
+  if(!authed)return;
+  const onErr=e=>reportClientError(e.message||e.error?.message,(e.filename||'').split('/').pop()+(e.lineno?':'+e.lineno:''));
+  const onRej=e=>reportClientError(e.reason?.message||String(e.reason||''),'unhandled promise');
+  window.addEventListener('error',onErr);window.addEventListener('unhandledrejection',onRej);
+  return()=>{window.removeEventListener('error',onErr);window.removeEventListener('unhandledrejection',onRej)};
+ },[authed]);
 
  useEffect(()=>{
   if(typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator){
@@ -3901,20 +3925,22 @@ function App(){
  useEffect(()=>{
   // Force first page to 'overview' (Printer status) on any login or user change
   if (authed) {
-   setPage('overview');
+   setPage(p=>p==='discover'&&currentUser?.role==='member'?p:'overview');
   }
  }, [authed, currentUser?.id]);
 
  const isAdmin = currentUser?.role === 'admin';
+ const canManage = isAdmin || currentUser?.role === 'member';
 
  useEffect(()=>{
   if (authed && !isAdmin && page === 'settings') {
    setPage('overview');
   }
- }, [authed, isAdmin, page]);
+  if (authed && currentUser && !canManage && page === 'discover') setPage('overview');
+ }, [authed, isAdmin, canManage, page, currentUser]);
 
  if(authed===null)return <div className="boot">Loading Neptune Print Farm…</div>;
- if(!authed)return <Login theme={theme} toggleTheme={toggleTheme} done={u=>{setCurrentUser(u);setAuthed(true);setPage('overview');}}/>;
+ if(!authed)return <Login theme={theme} toggleTheme={toggleTheme} done={(u,isNew)=>{setCurrentUser(u);setAuthed(true);setPage(isNew?'discover':'overview');}}/>;
 
  const isLocal = Boolean(
   window.location.hostname === 'localhost' ||
@@ -3974,6 +4000,14 @@ function App(){
    <button className={'nav '+(page==='alerts'?'active':'')} onClick={()=>setPage('alerts')}>
     <Bell size={17}/> <span>Alerts & events</span>
    </button>
+   <button className={'nav '+(page==='maintenance'?'active':'')} onClick={()=>setPage('maintenance')}>
+    <Wrench size={17}/> <span>Maintenance</span>
+   </button>
+   {canManage && (
+    <button className={'nav '+(page==='discover'?'active':'')} onClick={()=>setPage('discover')}>
+     <Radar size={17}/> <span>Add printers</span>
+    </button>
+   )}
    {isAdmin && (
     <button className={'nav '+(page==='settings'?'active':'')} onClick={()=>setPage('settings')}>
      <Settings2 size={17}/> <span>Printer settings</span>
@@ -4038,7 +4072,8 @@ function App(){
        <div className="farmMenuIdentity">
         <strong>{currentUser?.name || currentUser?.email || 'User'}</strong>
         {currentUser?.name && currentUser?.email && <small>{currentUser.email}</small>}
-        <span className={'roleBadge '+(isAdmin?'admin':'guest')}>{isAdmin?'Admin':'Guest'}</span>
+        {currentUser?.farmId && <span className="farmIdTag"><IdCard size={12}/> Farm ID {currentUser.farmId}</span>}
+        <span className={'roleBadge '+(isAdmin?'admin':currentUser?.role==='member'?'member':'guest')}>{isAdmin?'Admin':currentUser?.role==='member'?'Member':'Guest'}</span>
        </div>
        <div className="farmMenuDivider"/>
        {isAdmin && <button onClick={()=>setShowUsersModal(true)}><Users size={15}/> Manage users & guests</button>}
@@ -4049,7 +4084,7 @@ function App(){
    </header>
 
    <div className="mobileNav">
-    {[['overview','Printers',LayoutGrid],['completed','Production',PackageCheck],['alerts','Alerts',Bell],...(isAdmin?[['settings','Settings',Settings2]]:[])].map(([key,title,Icon])=>(
+    {[['overview','Printers',LayoutGrid],['completed','Production',PackageCheck],['alerts','Alerts',Bell],['maintenance','Upkeep',Wrench],...(canManage?[['discover','Add',Radar]]:[]),...(isAdmin?[['settings','Settings',Settings2]]:[])].map(([key,title,Icon])=>(
      <button key={key} className={page===key?'active':''} aria-current={page===key?'page':undefined} onClick={()=>setPage(key)}><Icon size={17}/>{title}</button>
     ))}
    </div>
@@ -4061,7 +4096,7 @@ function App(){
      <section className="fleetHero">
       <div className="fleetHeroText">
        <h1>Printer fleet</h1>
-       <p><span className={'hostConnectionDot '+(!error&&online?'connected':'')}/>{error?'Updates delayed':refreshed?`${online} of ${total} printers online`:'Connecting to farm…'}{!isAdmin?' · View only':''}</p>
+       <p><span className={'hostConnectionDot '+(!error&&online?'connected':'')}/>{error?'Updates delayed':refreshed?`${online} of ${total} printers online`:'Connecting to farm…'}{!canManage?' · View only':''}</p>
       </div>
       <div className="fleetHeroActions">
        <button aria-label="Refresh printer status" title="Refresh printer status" onClick={refresh}><RefreshCw size={16}/></button>
@@ -4105,7 +4140,7 @@ function App(){
       </div>
      </div>
      <section className="monitorList" data-view={fleetView}>
-      {!sortedPrinters.length && <p className="monitorEmpty">{!refreshed?'Waiting for printer status…':printerQuery?'No printers or files match your search.':fleetFilter==='all'?'No printers available.':'No printers match this status.'}</p>}
+      {!sortedPrinters.length && <p className="monitorEmpty">{!refreshed?'Waiting for printer status…':printerQuery?'No printers or files match your search.':fleetFilter==='all'?(canManage?<>No printers yet. <button type="button" className="ftBtn small" onClick={()=>setPage('discover')}><Radar size={14}/> Find printers on your network</button></>:'No printers available.'):'No printers match this status.'}</p>}
       {sortedPrinters.map(p=>(
        <PrinterCard 
         key={p.id} 
@@ -4116,7 +4151,8 @@ function App(){
         onClearBed={handleClearBed}
         onReprint={setReprintPrinter}
         onFirmwareRestart={handleFirmwareRestart}
-        isAdmin={isAdmin}
+        onStressTest={setStressPrinter}
+        isAdmin={isAdmin||Boolean(p.canControl)}
        />
       ))}
      </section>
@@ -4143,6 +4179,10 @@ function App(){
     </>
    ):page==='completed'?(
     <CompletedPage data={completed} onSync={syncHistory} isAdmin={isAdmin}/>
+   ):page==='maintenance'?(
+    <MaintenancePage printers={printers} canEdit={canManage}/>
+   ):(page==='discover' && canManage)?(
+    <AddPrintersPage isLocal={isLocal} isAdmin={isAdmin} user={currentUser} printerCount={printers.length} onAdded={refresh}/>
    ):(page==='settings' && isAdmin)?(
     <SettingsPage list={config} reload={async()=>{await loadConfig();await refresh()}} systemInfo={systemInfo}/>
    ):(
@@ -4163,7 +4203,15 @@ function App(){
      onClose={()=>{setControlPrinter(null);setControlTab('job')}} 
      initialTab={controlTab}
      onRefresh={refresh}
-     isAdmin={isAdmin}
+     isAdmin={isAdmin||Boolean(controlPrinter.canControl)}
+    />
+   )}
+
+   {stressPrinter&&(
+    <StressTestModal
+     p={printers.find(x=>x.id===stressPrinter.id)||stressPrinter}
+     canControl={isAdmin||Boolean(stressPrinter.canControl)}
+     onClose={()=>{setStressPrinter(null);refresh()}}
     />
    )}
 
@@ -4214,6 +4262,7 @@ class ErrorBoundary extends React.Component {
  }
  componentDidCatch(error, info) {
   console.error('UI Crash caught by ErrorBoundary:', error, info);
+  reportClientError('Dashboard crashed: '+(error?.message||error),'render');
  }
  render() {
   if (this.state.hasError) {

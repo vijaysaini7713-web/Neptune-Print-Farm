@@ -10,6 +10,9 @@ import bcrypt from 'bcryptjs';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import { createMaintenance, SEVERITIES, CATEGORIES, CHECK_INTERVAL_MS } from './maintenance.js';
+import { createStressTests } from './stresstest.js';
+import { createDiscovery, probeMoonraker, localSubnets } from './discovery.js';
 
 process.on('uncaughtException', (err) => {
  console.error('Uncaught Exception:', err);
@@ -19,9 +22,10 @@ process.on('unhandledRejection', (reason) => {
 });
 const app=express(),port=Number(process.env.PORT||3080),root=process.cwd();
 app.set('trust proxy', 1);
-const dataDir=path.join(root,'data'),configDir=path.join(root,'config');
+// FARM_DATA_DIR / FARM_CONFIG_DIR let a second (test) instance run without touching the live farm's files
+const dataDir=process.env.FARM_DATA_DIR?path.resolve(process.env.FARM_DATA_DIR):path.join(root,'data'),configDir=process.env.FARM_CONFIG_DIR?path.resolve(process.env.FARM_CONFIG_DIR):path.join(root,'config');
 fs.mkdirSync(dataDir,{recursive:true});
-const configFile=path.join(configDir,'printers.json'),exampleFile=path.join(configDir,'printers.example.json'),historyFile=path.join(dataDir,'events.json'),completedFile=path.join(dataDir,'completed_prints.json'),jobsFile=path.join(dataDir,'print_jobs.json'),clearedFile=path.join(dataDir,'cleared_prints.json'),hostSettingsFile=path.join(dataDir,'host_settings.json'),runoutFile=path.join(dataDir,'runout_state.json'),jobHoldFile=path.join(dataDir,'job_holds.json'),jobStartsFile=path.join(dataDir,'job_starts.json'),usersFile=path.join(dataDir,'users.json');
+const configFile=path.join(configDir,'printers.json'),exampleFile=path.join(root,'config','printers.example.json'),historyFile=path.join(dataDir,'events.json'),completedFile=path.join(dataDir,'completed_prints.json'),jobsFile=path.join(dataDir,'print_jobs.json'),clearedFile=path.join(dataDir,'cleared_prints.json'),hostSettingsFile=path.join(dataDir,'host_settings.json'),runoutFile=path.join(dataDir,'runout_state.json'),jobHoldFile=path.join(dataDir,'job_holds.json'),jobStartsFile=path.join(dataDir,'job_starts.json'),usersFile=path.join(dataDir,'users.json');
 const defaultHostSettings = {
  farmName: 'Neptune Print Farm',
  primaryIp: '',
@@ -97,6 +101,17 @@ const current=new Map(),last=new Map(),completedState=new Map(),progressSamples=
 const offlineSince=new Map(),offlineAlertSent=new Map();
 const idleSince=new Map(),errorSince=new Map(),pauseSince=new Map();
 const etaSmoothed=new Map();
+// Troubleshooting log, stress tests and LAN discovery (see the modules for details)
+const maintenance=createMaintenance({file:path.join(dataDir,'maintenance_log.json'),getPrinters:()=>printers,getCurrent:id=>current.get(id),validHost:h=>validHost(h)});
+const stressTests=createStressTests({file:path.join(dataDir,'stress_tests.json'),getPrinter:id=>printers.find(p=>p.id===id),getCurrent:id=>current.get(id),
+ onFinished:job=>{
+  const failed=job.steps.filter(s=>s.status==='fail').map(s=>s.label),warned=job.steps.filter(s=>s.status==='warn').map(s=>s.label);
+  const sev=job.verdict==='fail'?'error':job.verdict==='warn'?'warning':'info';
+  const text=job.verdict==='cancelled'?'stopped before finishing':job.verdict==='pass'?'all checks passed':[failed.length&&'failed: '+failed.join(', '),warned.length&&'check: '+warned.join(', ')].filter(Boolean).join(' · ')||job.error||job.verdict;
+  maintenance.add({printerId:job.printerId,printerName:job.printerName,severity:sev,category:'stress-test',message:`Stress test ${job.verdict==='cancelled'?'':job.verdict?.toUpperCase()+' — '}${text}${job.error&&job.verdict!=='cancelled'?' ('+job.error+')':''}`,source:'stress-test'});
+  record(job.printerId,'command',`${job.printerName}: Stress test finished — ${job.verdict}`);
+ }});
+const discovery=createDiscovery({});
 const secret=process.env.JWT_SECRET,password=process.env.ADMIN_PASSWORD;
 if(!secret||secret.length<32||!password||password.startsWith('replace-with')||password.startsWith('change-this')){console.error('Set ADMIN_PASSWORD and a 32+ character JWT_SECRET in .env');process.exit(1)}
 const passwordHash=bcrypt.hashSync(password,11);
@@ -197,6 +212,11 @@ function record(printerId,type,message){
    tag: 'farm-' + type,
    url: '/'
   });
+ }
+ // Problems also go to the troubleshooting log
+ if(['error','offline','runout','lowfilament'].includes(type)){
+  const back=type==='offline'&&/back online/i.test(message);
+  maintenance.add({printerId,severity:back?'info':type==='error'?'error':'warning',category:type==='offline'?'connection':'alert',message,source:'alert'});
  }
 }
 
@@ -1034,7 +1054,8 @@ app.post('/api/login',limitLogin,async(req,res)=>{
   email: matchedUser.email,
   name: matchedUser.name || (matchedUser.role === 'admin' ? 'Farm Admin' : 'Guest User'),
   role: matchedUser.role || 'guest',
-  assignedPrinters: matchedUser.assignedPrinters || ['*']
+  assignedPrinters: matchedUser.assignedPrinters || (matchedUser.role === 'member' ? [] : ['*']),
+  farmId: matchedUser.farmId || null
  };
 
  const token = jwt.sign(tokenPayload, secret, { expiresIn: '12h' });
@@ -1063,6 +1084,38 @@ function requireAdmin(req,res,next){
   next();
  });
 }
+
+// Requests from the farm's own network only: not through the Cloudflare tunnel
+// (which always adds cf-connecting-ip) and with no public address in the chain.
+const privateIp=ip=>{const a=String(ip||'').replace(/^::ffff:/,'');return a==='::1'||/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a)};
+function isLanRequest(req){
+ if(req.headers['cf-connecting-ip'])return false;
+ if(!privateIp(req.socket?.remoteAddress))return false;
+ const xff=req.headers['x-forwarded-for'];
+ if(typeof xff==='string'&&xff.split(',').some(x=>x.trim()&&!privateIp(x.trim())))return false;
+ return true;
+}
+// Admins control every printer; members (self sign-up accounts) only the printers they added; guests none.
+function ownsPrinter(user,p){
+ if(!user||!p)return false;
+ if(user.role==='admin')return true;
+ return user.role==='member'&&Boolean(p.ownerEmail&&p.ownerEmail.toLowerCase()===String(user.email||'').toLowerCase());
+}
+function requireControl(req,res,next){
+ auth(req,res,()=>{
+  const p=printers.find(x=>x.id===req.params.id);
+  if(!p)return res.status(404).json({error:'Printer not found'});
+  if(!ownsPrinter(req.user,p))return res.status(403).json({error:req.user?.role==='guest'?'Guest accounts have view-only access':'You can only control printers you added'});
+  req.printer=p;next();
+ });
+}
+function requireManager(req,res,next){
+ auth(req,res,()=>{
+  if(!['admin','member'].includes(req.user?.role))return res.status(403).json({error:'Guest accounts have view-only access'});
+  next();
+ });
+}
+const visiblePrinterIds=user=>new Set(printers.filter(p=>canSeePrinter(user,p)).map(p=>p.id));
 
 function getNetworkInfo(req){
  const nets=os.networkInterfaces();
@@ -1117,17 +1170,18 @@ app.get('/api/system-info',(req,res)=>{
     email: decoded.email || 'admin@neptunemonitor.com',
     name: decoded.name || 'Farm Admin',
     role: decoded.role || 'admin',
-    assignedPrinters: decoded.assignedPrinters || ['*']
+    assignedPrinters: decoded.assignedPrinters || ['*'],
+    farmId: decoded.farmId || null
    };
   }
  }catch{}
- res.json({...net,authenticated:authed,user});
+ res.json({...net,authenticated:authed,user,canSignup:isLanRequest(req)});
 });
 
 app.all('/api/printers/:id/proxy/*',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
- if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
- if(req.user?.role==='guest'&&['POST','PUT','PATCH','DELETE'].includes(req.method)){
+ if(!p||!p.enabled||!validHost(p.host)||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found or disabled'});
+ if(['POST','PUT','PATCH','DELETE'].includes(req.method)&&!ownsPrinter(req.user,p)){
   return res.status(403).json({error:'Guest accounts have view-only access'});
  }
  const subpath=req.params[0]||'';
@@ -1159,7 +1213,8 @@ app.all('/api/printers/:id/proxy/*',auth,async(req,res)=>{
 app.post(['/api/printers/:id/command', '/api/printers/:id/control'],auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
- if(req.user?.role==='guest')return res.status(403).json({error:'Guest accounts have view-only access. Printer controls, pausing, stopping, and G-code commands are disabled.'});
+ if(!ownsPrinter(req.user,p))return res.status(403).json({error:req.user?.role==='member'?'You can only control printers you added':'Guest accounts have view-only access. Printer controls, pausing, stopping, and G-code commands are disabled.'});
+ if(stressTests.isRunning(p.id)&&!['emergency_stop','cooldown'].includes(req.body?.action))return res.status(409).json({error:'A stress test is running on this printer. Stop it first.'});
  const {action,gcode}=req.body||{};
  let targetPath='',payload=null;
  if(action==='pause')targetPath='/printer/print/pause';
@@ -1238,7 +1293,7 @@ app.post(['/api/printers/:id/command', '/api/printers/:id/control'],auth,async(r
 
 app.get('/api/printers/:id/files',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
- if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
+ if(!p||!p.enabled||!validHost(p.host)||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found or disabled'});
  try{
   const r=await fetch(`http://${p.host}:${p.port}/server/files/list?root=gcodes`,{signal:AbortSignal.timeout(6000)});
   if(!r.ok)return res.status(r.status).json({error:'Moonraker HTTP '+r.status});
@@ -1260,7 +1315,8 @@ app.get('/api/printers/:id/files',auth,async(req,res)=>{
 app.post('/api/printers/:id/print-file',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
- if(req.user?.role==='guest')return res.status(403).json({error:'Guest accounts have view-only access'});
+ if(!ownsPrinter(req.user,p))return res.status(403).json({error:'Guest accounts have view-only access'});
+ if(stressTests.isRunning(p.id))return res.status(409).json({error:'A stress test is running on this printer. Stop it first.'});
 
  const cur=current.get(p.id);
  if(cur&&(cur.status==='printing'||cur.status==='paused')){
@@ -1313,7 +1369,7 @@ app.post('/api/printers/:id/print-file',auth,async(req,res)=>{
 
 app.get('/api/printers/:id/console',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
- if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
+ if(!p||!p.enabled||!validHost(p.host)||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found or disabled'});
  try{
   const count=Math.min(100,Math.max(10,Number(req.query.count)||50));
   const r=await fetch(`http://${p.host}:${p.port}/server/gcode_store?count=${count}`,{signal:AbortSignal.timeout(4500)});
@@ -1328,7 +1384,7 @@ app.get('/api/printers/:id/console',auth,async(req,res)=>{
 app.post('/api/printers/:id/clear-completed',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p)return res.status(404).json({error:'Printer not found'});
- if(req.user?.role==='guest')return res.status(403).json({error:'Guest accounts have view-only access'});
+ if(!ownsPrinter(req.user,p))return res.status(403).json({error:'Guest accounts have view-only access'});
  const comp=completedState.get(p.id);
  completedState.delete(p.id);
  const jobId=comp?.jobId||'cleared_'+Date.now();
@@ -1355,7 +1411,8 @@ app.get('/api/me',auth,(req,res)=>{
    email: req.user?.email || 'admin@neptunemonitor.com',
    name: req.user?.name || 'Farm Admin',
    role: req.user?.role || 'admin',
-   assignedPrinters: req.user?.assignedPrinters || ['*']
+   assignedPrinters: req.user?.assignedPrinters || ['*'],
+   farmId: req.user?.farmId || null
   }
  });
 });
@@ -1451,9 +1508,8 @@ app.get('/api/printers/:id/camera/stream',auth,async(req,res)=>{
 });
 
 // Record a spool change: a full spool by default, or a partly used one
-app.post('/api/printers/:id/spool',requireAdmin,(req,res)=>{
- const p=printers.find(x=>x.id===req.params.id);
- if(!p)return res.status(404).json({error:'Printer not found'});
+app.post('/api/printers/:id/spool',requireControl,(req,res)=>{
+ const p=req.printer;
  const capacityG=Number(req.body?.capacityG)||DEFAULT_SPOOL_G;
  const remainingG=req.body?.remainingG==null||req.body.remainingG===''?null:Number(req.body.remainingG);
  if(!(capacityG>0&&capacityG<=10000)||(remainingG!=null&&!(remainingG>=0&&remainingG<=capacityG)))return res.status(400).json({error:'Enter a spool size up to 10 kg, and grams left no more than the spool size'});
@@ -1467,7 +1523,7 @@ app.get('/api/printers',auth,(req,res)=>{
   const c=cameraCache.get(p.id);
   if(p.enabled&&validHost(p.host)&&(!c||Date.now()-c.checkedAt>60000))void resolveCamera(p).catch(()=>{});
   const cur=current.get(p.id)||{...p,status:'connecting',connected:false};
-  return {...cur,camera:publicCamera(c),spool:publicSpool(p.id,cur)};
+  return {...cur,camera:publicCamera(c),spool:publicSpool(p.id,cur),stressTestRunning:stressTests.isRunning(p.id),canControl:ownsPrinter(req.user,p)};
  });
  if (req.user && req.user.role !== 'admin') {
   const userPrinters = Array.isArray(req.user.assignedPrinters) ? req.user.assignedPrinters : [];
@@ -1642,8 +1698,8 @@ app.put('/api/users/:id', requireAdmin, async (req, res) => {
   target.email = cleanEmail;
  }
  if (name && typeof name === 'string') target.name = name.trim();
- if (role && (role === 'admin' || role === 'guest')) {
-  if (target.role === 'admin' && role === 'guest') {
+ if (role && ['admin','guest','member'].includes(role)) {
+  if (target.role === 'admin' && role !== 'admin') {
    const adminCount = users.filter(u => u.role === 'admin').length;
    if (adminCount <= 1) return res.status(400).json({ error: 'Cannot demote the only admin account' });
   }
@@ -1934,6 +1990,143 @@ app.post('/api/host-settings/detect-telegram-chat', auth, async (req, res) => {
 });
 
 app.post('/api/test-telegram',auth,(_req,res)=>{void telegram('Test notification from Neptune Print Farm');res.json({ok:true,note:'Delivery attempted; check your Telegram bot chat'})});
+
+// ---- New-user sign-up (farm LAN only) -----------------------------------------
+// Someone on the farm network can create their own account. They get a farm ID
+// and a "member" role: they can add and control their own printers only.
+const newFarmId=()=>{const abc='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let id;do{id='NF-'+Array.from(crypto.randomBytes(6),b=>abc[b%abc.length]).join('')}while(users.some(u=>u.farmId===id));return id};
+app.post('/api/signup',limitLogin,async(req,res)=>{
+ if(!isLanRequest(req))return res.status(403).json({error:'New accounts can only be created on the farm local network (LAN). Ask the farm admin for an account.'});
+ const {name,email,password}=req.body||{};
+ const cleanEmail=typeof email==='string'?email.trim().toLowerCase():'';
+ if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)||cleanEmail.length>120)return res.status(400).json({error:'Enter a valid email address'});
+ if(typeof password!=='string'||password.length<8)return res.status(400).json({error:'Password must be at least 8 characters'});
+ if(users.some(u=>u.email.toLowerCase()===cleanEmail))return res.status(400).json({error:'An account with this email already exists. Sign in instead.'});
+ const user={id:'user_'+crypto.randomUUID().slice(0,8),farmId:newFarmId(),email:cleanEmail,name:(typeof name==='string'&&name.trim().slice(0,60))||cleanEmail.split('@')[0],
+  passwordHash:await bcrypt.hash(password,11),role:'member',assignedPrinters:[],createdAt:new Date().toISOString()};
+ users.push(user);save(usersFile,users);
+ record('system','user',`New account created on the LAN: ${user.email} (${user.farmId})`);
+ const tokenPayload={userId:user.id,email:user.email,name:user.name,role:user.role,assignedPrinters:[],farmId:user.farmId};
+ res.cookie('farm_session',jwt.sign(tokenPayload,secret,{expiresIn:'12h'}),{httpOnly:true,sameSite:'strict',secure:process.env.COOKIE_SECURE==='true',maxAge:43200000});
+ res.json({ok:true,user:tokenPayload});
+});
+
+// ---- Add / remove a single printer (admins and members) ------------------------
+const lanHostOk=h=>privateIp(h)||/\.local$/i.test(h);
+app.post('/api/printers',requireManager,(req,res)=>{
+ const {name,host,port,ownerEmail}=req.body||{};
+ const h=typeof host==='string'?host.trim():'';
+ const prt=Number(port)||80;
+ if(!validHost(h)||!Number.isInteger(prt)||prt<1||prt>65535)return res.status(400).json({error:'Enter a valid IP address and port'});
+ if(req.user.role!=='admin'&&!lanHostOk(h))return res.status(400).json({error:'Printers must be on the local network (10.x, 172.16-31.x, 192.168.x or .local)'});
+ const dup=printers.find(p=>p.host===h&&p.port===prt);
+ if(dup)return res.status(409).json({error:`${h} is already in the farm as "${dup.name}"`});
+ if(printers.length>=100)return res.status(400).json({error:'The farm already has 100 printers'});
+ const owner=req.user.role==='admin'?((typeof ownerEmail==='string'&&ownerEmail.trim().toLowerCase())||'admin@neptunemonitor.com'):String(req.user.email).toLowerCase();
+ const printer={id:'printer-'+crypto.randomUUID().slice(0,8),name:(typeof name==='string'&&name.trim().slice(0,80))||('Printer '+h),host:h,port:prt,enabled:true,ownerEmail:owner};
+ printers.push(printer);save(configFile,printers);
+ record(printer.id,'command',`${printer.name}: Added to the farm (${h}:${prt}) by ${req.user.email}`);
+ void poll();void syncPrinterHistory(printer);
+ res.json({ok:true,printer});
+});
+app.delete('/api/printers/:id',requireControl,(req,res)=>{
+ if(stressTests.isRunning(req.printer.id))return res.status(409).json({error:'Stop the stress test first'});
+ printers=printers.filter(p=>p.id!==req.printer.id);save(configFile,printers);
+ current.delete(req.printer.id);last.delete(req.printer.id);
+ record(req.printer.id,'command',`${req.printer.name}: Removed from the farm by ${req.user.email}`);
+ res.json({ok:true});
+});
+
+// ---- LAN discovery ---------------------------------------------------------------
+function discoveryView(user){
+ const st=discovery.state;
+ return {...st,subnets:st.subnets.map(s=>({prefix:s.prefix+'.0/24',interface:s.interface,hostIp:s.hostIp})),
+  found:st.found.map(f=>{
+   const p=printers.find(x=>x.host===f.host);
+   return {...f,added:p?{id:p.id,name:p.name,mine:ownsPrinter(user,p)}:null};
+  })};
+}
+app.get('/api/discovery',requireManager,(req,res)=>res.json(discoveryView(req.user)));
+app.post('/api/discovery/scan',requireManager,(req,res)=>{
+ void discovery.scan({force:Boolean(req.body?.force)});
+ res.json(discoveryView(req.user));
+});
+app.post('/api/discovery/probe',requireManager,async(req,res)=>{
+ const h=typeof req.body?.host==='string'?req.body.host.trim():'';
+ if(!validHost(h))return res.status(400).json({error:'Enter a valid IP address'});
+ if(req.user.role!=='admin'&&!lanHostOk(h))return res.status(400).json({error:'Only local network addresses can be checked'});
+ const ports=Number(req.body?.port)?[Number(req.body.port)]:[80,7125];
+ for(const prt of ports){
+  const hit=await probeMoonraker(h,prt,4000);
+  if(hit){const p=printers.find(x=>x.host===h);return res.json({ok:true,printer:{...hit,added:p?{id:p.id,name:p.name,mine:ownsPrinter(req.user,p)}:null}})}
+ }
+ res.status(404).json({error:`No Moonraker/Klipper printer answered at ${h} on port ${ports.join(' or ')}. Check the IP and that the printer is on.`});
+});
+
+// ---- Troubleshooting / maintenance log ------------------------------------------
+app.get('/api/maintenance',auth,(req,res)=>{
+ const admin=req.user?.role==='admin';
+ const ids=visiblePrinterIds(req.user);
+ const list=maintenance.entries.filter(e=>admin||ids.has(e.printerId));
+ const open=list.filter(e=>!e.resolved);
+ res.json({entries:list.map(({key,...e})=>e),lastCheck:maintenance.lastCheck,nextCheckAt:maintenance.nextCheckAt(),checking:maintenance.checking,intervalMin:CHECK_INTERVAL_MS/60000,
+  severities:SEVERITIES,categories:CATEGORIES,canEdit:req.user?.role!=='guest',
+  counts:{open:open.length,critical:open.filter(e=>e.severity==='critical').length,error:open.filter(e=>e.severity==='error').length,warning:open.filter(e=>e.severity==='warning').length,resolved:list.length-open.length}});
+});
+app.post('/api/maintenance/check',requireManager,async(_req,res)=>{
+ const result=await maintenance.runCheck('manual');
+ res.json({ok:true,lastCheck:result});
+});
+const editableEntry=(user,e)=>user.role==='admin'||(e.printerId!=='system'&&ownsPrinter(user,printers.find(p=>p.id===e.printerId)));
+app.patch('/api/maintenance',requireManager,(req,res)=>{
+ const ids=new Set(Array.isArray(req.body?.ids)?req.body.ids.filter(x=>typeof x==='string').slice(0,3000):[]);
+ if(typeof req.body?.resolved!=='boolean')return res.status(400).json({error:'Nothing to change'});
+ const allowed=maintenance.entries.filter(e=>ids.has(e.id)&&editableEntry(req.user,e)).map(e=>e.id);
+ res.json({ok:true,updated:maintenance.update(allowed,{resolved:req.body.resolved},req.user)});
+});
+app.delete('/api/maintenance',requireManager,(req,res)=>{
+ const scope=req.body?.scope;
+ const ids=new Set(Array.isArray(req.body?.ids)?req.body.ids:[]);
+ if(!['resolved','all','ids'].includes(scope))return res.status(400).json({error:'Choose what to clear'});
+ const removed=maintenance.remove(e=>editableEntry(req.user,e)&&(scope==='all'||(scope==='resolved'&&e.resolved)||(scope==='ids'&&ids.has(e.id))));
+ res.json({ok:true,removed});
+});
+// Errors from the browser dashboard (rate limited)
+let clientErrWindow={start:0,n:0};
+app.post('/api/maintenance/client-error',auth,(req,res)=>{
+ const now=Date.now();
+ if(now-clientErrWindow.start>60000)clientErrWindow={start:now,n:0};
+ if(++clientErrWindow.n>20)return res.json({ok:false});
+ const msg=String(req.body?.message||'').slice(0,300);
+ if(msg)maintenance.add({severity:'error',category:'app',message:'Dashboard error: '+msg+(req.body?.where?` (${String(req.body.where).slice(0,120)})`:''),source:'browser'});
+ res.json({ok:true});
+});
+
+// ---- Stress test -------------------------------------------------------------------
+app.get('/api/printers/:id/stress-test',auth,(req,res)=>{
+ const p=printers.find(x=>x.id===req.params.id);
+ if(!p||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found'});
+ res.json({job:stressTests.get(p.id),limits:stressTests.LIMITS,running:stressTests.isRunning(p.id)});
+});
+app.post('/api/printers/:id/stress-test',requireControl,(req,res)=>{
+ if(req.body?.confirm!==true)return res.status(400).json({error:'Confirm that the printer may move and heat before starting'});
+ try{
+  const job=stressTests.start(req.printer.id,req.body||{},req.user);
+  record(req.printer.id,'command',`${req.printer.name}: Stress test started by ${req.user.email}`);
+  res.json({ok:true,job});
+ }catch(e){res.status(400).json({error:e.message})}
+});
+app.post('/api/printers/:id/stress-test/cancel',requireControl,(req,res)=>{
+ res.json({ok:stressTests.cancel(req.printer.id)});
+});
+app.get('/api/stress-tests',auth,(req,res)=>res.json(stressTests.history(req.user.role==='admin'?null:visiblePrinterIds(req.user))));
+app.get('/api/stress-tests/:id',auth,(req,res)=>{
+ const r=stressTests.report(req.params.id);
+ const p=r&&printers.find(x=>x.id===r.printerId);
+ if(!r||(req.user.role!=='admin'&&(!p||!canSeePrinter(req.user,p))))return res.status(404).json({error:'Report not found'});
+ res.json(r);
+});
+
 const dist=path.join(root,'dist');
 if(fs.existsSync(dist)){
  app.use(express.static(dist,{
@@ -1954,3 +2147,4 @@ void poll();
 setInterval(()=>void poll(),Math.max(2500,Number(process.env.POLL_MS)||5000));
 void syncAllHistory();
 setInterval(()=>void syncAllHistory(),60000);
+maintenance.start();

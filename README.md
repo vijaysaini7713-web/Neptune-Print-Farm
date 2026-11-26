@@ -64,6 +64,12 @@ For remote access use **Tailscale** or another secure private network between yo
 - Date & day-wise production breakdown with filter by Today, Yesterday, Last 7 Days, or Custom Date
 - History of observed state changes and Telegram alerts
 - Responsive dark dashboard and single-admin login
+- **Maintenance page** (troubleshooting log): every 5 minutes, and on demand, each printer is checked for console errors and warnings, Klipper and Moonraker config warnings, connection problems, heater faults, host throttling and low disk space. Farm-server warnings and errors, and dashboard errors, are logged too. Entries are saved in `data/maintenance_log.json`. You can filter them, mark them resolved, or clear them.
+- **Stress test** (button on each printer card): homes X/Y/Z, moves each axis across its range and checks the endstops; heats the nozzle and bed and measures time to target and stability; then probes or reads the bed mesh and shows it as a digital height map. Each part is graded pass / check / fail. It asks you to confirm before anything moves or heats, and switches the heaters off when it ends or is stopped. Reports are saved in `data/stress_tests.json`.
+- **Add printers (LAN discovery)**: scans the farm host's local /24 network for Moonraker (Klipper) printers on ports 80 and 7125 and lists them with their IPs, each added in one click. Manual IP entry is still available.
+- **Sign-up on the LAN**: on the farm network the login page offers *Create an account*. New accounts get a farm ID and a *member* role that can add and control only their own printers. Sign-up is refused through the Cloudflare tunnel.
+
+To test without touching the live farm, run a second server with `PORT`, `FARM_DATA_DIR` and `FARM_CONFIG_DIR` set, and point the dev UI at it with `FARM_API=http://127.0.0.1:<port> npx vite`.
 
 ## Limitations
 
