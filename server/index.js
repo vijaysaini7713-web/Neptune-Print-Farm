@@ -68,19 +68,34 @@ try {
 }
 let pushSubscriptions = read(pushSubsFile, []);
 
-async function sendPushToAll({ title, body, tag, url }) {
+// Problems a person must act on; everything else is an informational update
+const URGENT_PUSH = new Set(['error', 'runout', 'offline', 'lowfilament', 'paused', 'cancelled']);
+async function sendPushToAll({ title, body, tag, url, printerId, type, ttl }) {
  if (!pushSubscriptions.length) return;
+ const urgent = URGENT_PUSH.has(type);
  const payload = JSON.stringify({
   title: title || 'Neptune Print Farm',
   body: body || '',
   tag: tag || 'farm-alert',
-  url: url || '/'
+  url: url || '/',
+  printerId: printerId || null,
+  type: type || null,
+  time: new Date().toISOString() // when it happened, not when the phone receives it
  });
+ // A sleeping / offline phone gets queued pushes in a burst when it wakes up.
+ // - TTL: the push service drops a message if it can't deliver it in time
+ // - topic: only the newest queued message per printer is kept (older ones are replaced)
+ // - urgency high: problems wake the phone instead of waiting for it
+ const options = {
+  TTL: ttl ?? (urgent ? 6 * 3600 : 30 * 60),
+  urgency: urgent ? 'high' : 'normal',
+  ...(printerId ? { topic: 'p' + crypto.createHash('sha1').update(String(printerId)).digest('hex').slice(0, 24) + (urgent ? 'u' : 'i') } : {})
+ };
  const deadEndpoints = new Set();
  await Promise.all(
   pushSubscriptions.map(async (sub) => {
    try {
-    await webpush.sendNotification(sub, payload);
+    await webpush.sendNotification(sub, payload, options);
    } catch (err) {
     if (err.statusCode === 404 || err.statusCode === 410) {
      deadEndpoints.add(sub.endpoint);
@@ -224,8 +239,11 @@ function record(printerId,type,message){
   void sendPushToAll({
    title,
    body: message,
-   tag: 'farm-' + type,
-   url: '/'
+   // One notification per printer on the phone: its newest event replaces the older one
+   tag: printerId && printerId !== 'system' ? 'printer-' + printerId : 'farm-' + type,
+   url: '/',
+   printerId: printerId && printerId !== 'system' ? printerId : null,
+   type
   });
  }
  // Problems also go to the troubleshooting log
@@ -2023,7 +2041,8 @@ app.post('/api/push-test', auth, async (_req, res) => {
  await sendPushToAll({
   title: '🔔 Neptune Farm Test Alert',
   body: 'Push notifications are working live on your Android phone!',
-  tag: 'test'
+  tag: 'test',
+  ttl: 120
  });
  res.json({ ok: true, message: 'Notification sent to ' + pushSubscriptions.length + ' registered device(s)!' });
 });

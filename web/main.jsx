@@ -3874,6 +3874,18 @@ function App(){
    subscribeToWebPush(false).then(()=>setPushActive(true)).catch(e=>console.debug('Push auto-sync:', e));
   }
  },[]);
+ // Opening the dashboard shows the live state, so old notifications in the phone's
+ // tray are no longer needed: clear them on open and whenever the app comes back
+ useEffect(()=>{
+  if(!authed||!('serviceWorker' in navigator))return;
+  const clear=()=>{
+   if(document.visibilityState!=='visible')return;
+   navigator.serviceWorker.getRegistration().then(reg=>reg?.getNotifications?.()).then(list=>(list||[]).forEach(n=>n.close())).catch(()=>{});
+  };
+  clear();
+  document.addEventListener('visibilitychange',clear);
+  return()=>document.removeEventListener('visibilitychange',clear);
+ },[authed]);
  const[theme,setTheme]=useState(()=>{
   try{
    return localStorage.getItem('farm_theme')||'dark';
