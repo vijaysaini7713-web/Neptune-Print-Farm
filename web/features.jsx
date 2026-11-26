@@ -170,11 +170,12 @@ export function MaintenancePage({printers,canEdit,onOpenStressTest}){
 }
 
 // ---- Stress test ---------------------------------------------------------------
-export function StressTestModal({p,onClose,canControl}){
+export function StressTestModal({p,onClose,canControl,preset}){
+ const bedOnly=preset==='bed';
  const [state,setState]=useState(null);
  const [err,setErr]=useState('');
  const [view,setView]=useState('setup');
- const [opts,setOpts]=useState({axes:true,temps:true,mesh:'probe',nozzleTarget:200,bedTarget:60});
+ const [opts,setOpts]=useState({axes:!bedOnly,temps:!bedOnly,mesh:'probe',nozzleTarget:200,bedTarget:60});
  const [confirmed,setConfirmed]=useState(false);
  const [busy,setBusy]=useState(false);
  const job=state?.job;
@@ -222,7 +223,7 @@ export function StressTestModal({p,onClose,canControl}){
  return <div className="modalBackdrop" onClick={e=>{if(e.target===e.currentTarget&&!busy)onClose()}}>
   <div className="modalCard ftModal" role="dialog" aria-modal="true" aria-labelledby="stress-title">
    <div className="ftModalHead">
-    <div><h2 id="stress-title"><Activity size={18}/> Stress test</h2><p>{p.name}{p.host?' · '+p.host:''}</p></div>
+    <div><h2 id="stress-title">{bedOnly?<><Grid3x3 size={18}/> Bed level check</>:<><Activity size={18}/> Stress test</>}</h2><p>{p.name}{p.host?' · '+p.host:''}</p></div>
     <button className="iconButton" aria-label="Close" onClick={onClose}><X size={18}/></button>
    </div>
    {job&&!running&&<nav className="ftTabs inModal" aria-label="Stress test">
@@ -233,7 +234,7 @@ export function StressTestModal({p,onClose,canControl}){
     {err&&<div className="ftNotice is-error" role="alert">{err}</div>}
     {!state&&!err&&<p className="ftEmpty">Loading…</p>}
     {state&&view==='setup'&&!running&&<>
-     <p className="ftLead">Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</p>
+     <p className="ftLead">{bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. You can add the movement and heater tests below.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
      <fieldset className="stressOptions">
       <legend>What to test</legend>
       <label className="stressOpt"><input type="checkbox" checked={opts.axes} onChange={e=>setOpts(o=>({...o,axes:e.target.checked}))}/>
@@ -268,7 +269,7 @@ export function StressTestModal({p,onClose,canControl}){
       {(moves||opts.temps)&&<label className="stressConfirm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> The bed is clear and I am near the printer</label>}
       <div className="ftActions">
        <button className="ftBtn" onClick={onClose}>Cancel</button>
-       <button className="ftBtn primary" disabled={busy||nothing||((moves||opts.temps)&&!confirmed)} onClick={start}><Play size={15}/>{busy?'Starting…':'Start stress test'}</button>
+       <button className="ftBtn primary" disabled={busy||nothing||((moves||opts.temps)&&!confirmed)} onClick={start}><Play size={15}/>{busy?'Starting…':opts.mesh!=='off'&&!opts.axes&&!opts.temps?'Check bed level':'Start stress test'}</button>
       </div>
      </>}
     </>}

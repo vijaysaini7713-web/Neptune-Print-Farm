@@ -223,3 +223,13 @@
  .modalCard.ftModal{max-height:96vh}
  .meshCell{aspect-ratio:1.1}
 }
+
+/* Always-visible bed level button on the card summary row */
+.monitorSummary{grid-template-columns:36px minmax(105px,1.1fr) minmax(90px,1.3fr) minmax(64px,.55fr) auto auto}
+.monitorSummary .bedLevelQuick{gap:5px;white-space:nowrap;color:var(--accent)}
+.monitorSummary:has(.summaryReprint) .summaryReprint{grid-column:1/-1}
+@media (max-width:620px){
+ .monitorSummary{grid-template-columns:minmax(0,1fr) auto auto auto}
+ .monitorSummary .bedLevelQuick{grid-column:3;grid-row:1;padding:0 8px;color:var(--accent)}
+ .monitorSummary .infoButton:not(.bedLevelQuick){grid-column:4}
+}

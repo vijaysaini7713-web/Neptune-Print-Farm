@@ -1,7 +1,7 @@
 
 import React,{useEffect,useState} from 'react';
 import{createRoot}from'react-dom/client';
-import{Folder,FileText,Printer,Settings,Activity,Sparkles,LogOut,RefreshCw,AlertTriangle,CheckCircle2,Thermometer,Clock,Timer,Layers,Plus,Trash2,Bell,ShieldCheck,WifiOff,PackageCheck,CheckCheck,Search,Calendar,Filter,XCircle,TrendingUp,ExternalLink,Wifi,Globe,Radio,Server,Terminal,Play,Pause,Square,Flame,RotateCcw,RotateCw,Send,X,Home,ShieldAlert,Sliders,Sun,Moon,Move,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,ChevronUp,ChevronDown,Wind,Gauge,Compass,Zap,Key,Lock,Copy,Check,Cpu,HardDrive,Users,UserPlus,Eye,Shield,Mail,LayoutGrid,CircleCheckBig,TriangleAlert,Settings2,Video,VideoOff,Maximize2,Image as ImageIcon,Wrench,Radar,IdCard}from'lucide-react';
+import{Folder,FileText,Printer,Settings,Activity,Sparkles,LogOut,RefreshCw,AlertTriangle,CheckCircle2,Thermometer,Clock,Timer,Layers,Plus,Trash2,Bell,ShieldCheck,WifiOff,PackageCheck,CheckCheck,Search,Calendar,Filter,XCircle,TrendingUp,ExternalLink,Wifi,Globe,Radio,Server,Terminal,Play,Pause,Square,Flame,RotateCcw,RotateCw,Send,X,Home,ShieldAlert,Sliders,Sun,Moon,Move,ArrowUp,ArrowDown,ArrowLeft,ArrowRight,ChevronUp,ChevronDown,Wind,Gauge,Compass,Zap,Key,Lock,Copy,Check,Cpu,HardDrive,Users,UserPlus,Eye,Shield,Mail,LayoutGrid,CircleCheckBig,TriangleAlert,Settings2,Video,VideoOff,Maximize2,Image as ImageIcon,Wrench,Radar,IdCard,Grid3x3}from'lucide-react';
 import './style.css';
 import './monitor.css';
 import './theme.css';
@@ -259,6 +259,7 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
     <div className="machineTime">{activeJob && <strong>{Math.round(progressVal)}%</strong>}
      {activeJob && !isDone && p.remainingTime != null && <small>{fmtDuration(p.remainingTime)} left</small>}
     </div>
+    {isAdmin&&p.enabled&&onStressTest&&<button type="button" className="infoButton bedLevelQuick" title={'Check how level the bed of '+p.name+' is'} aria-label={'Bed level check for '+p.name} onClick={()=>onStressTest(p,'bed')}><Grid3x3 size={14}/><span>Bed level</span></button>}
     <button className="infoButton" aria-label={(showMore?'Less info for ':'More info for ')+p.name} aria-expanded={showMore} aria-controls={detailsId} onClick={()=>setShowMore(v=>!v)}>
      {showMore?'Less info':'More info'}{showMore?<ChevronUp size={14}/>:<ChevronDown size={14}/>}
     </button>
@@ -607,6 +608,12 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
        <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
       </button>
      )}
+     {isAdmin&&p.enabled&&onStressTest&&(
+      <button className="fleetBtn stress" onClick={()=>onStressTest(p,'bed')} title="Probe the bed and show it as a height map">
+       <Grid3x3 size={13}/>
+       <span>Bed level</span>
+      </button>
+     )}
      {p.enabled&&p.camera?.available&&(
       <button className="fleetBtn camera" onClick={()=>onOpenControl(p,'camera')} title={`Live camera for ${p.name}`}>
        <Video size={13}/>
@@ -739,6 +746,12 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
        <button className="fleetBtn stress" onClick={()=>onStressTest(p)} title={p.stressTestRunning?'Stress test running: open progress':'Test X/Y/Z movement, heaters and bed level'}>
         <Activity size={13}/>
         <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
+       </button>
+      )}
+      {isAdmin&&p.enabled&&onStressTest&&(
+       <button className="fleetBtn stress" onClick={()=>onStressTest(p,'bed')} title="Probe the bed and show it as a height map">
+        <Grid3x3 size={13}/>
+        <span>Bed level</span>
        </button>
       )}
       {p.enabled&&p.camera?.available&&(
@@ -1974,7 +1987,7 @@ function SpoolPanel({p,isAdmin,onRefresh}){
  );
 }
 
-function RemoteControlModal({p,isLocal,systemInfo,onClose,onRefresh,isAdmin=true,initialTab='job'}){
+function RemoteControlModal({p,isLocal,systemInfo,onClose,onRefresh,onBedLevelCheck,isAdmin=true,initialTab='job'}){
  const hasRunout = Boolean(
   (p.status === 'runout' || (p.filamentRunout === true && (p.status === 'printing' || p.status === 'paused'))) &&
   Boolean(p.file) &&
@@ -2291,6 +2304,7 @@ function RemoteControlModal({p,isLocal,systemInfo,onClose,onRefresh,isAdmin=true
          <button className="chipBtn" disabled={sending} onClick={()=>sendCommand('gcode','G28 Y')}>Home Y</button>
          <button className="chipBtn" disabled={sending} onClick={()=>sendCommand('gcode','G28 Z')}>Home Z</button>
          <button className="chipBtn primary" disabled={sending} style={{background:'rgba(20,184,166,0.18)',borderColor:'rgba(20,184,166,0.45)',color:'#2dd4bf'}} onClick={()=>sendCommand('level',null,'Start Auto Bed Mesh Leveling (BED_MESH_CALIBRATE)? The toolhead will home and probe grid points.')}>Auto Bed Level (Mesh)</button>
+         {onBedLevelCheck&&<button className="chipBtn primary" onClick={()=>onBedLevelCheck(p)}><Grid3x3 size={13}/> Bed level check (heatmap)</button>}
          <button className="chipBtn warn" disabled={sending} onClick={()=>sendCommand('gcode','M84')}>Motors Off (M84)</button>
         </div>
        </div>
@@ -3839,6 +3853,8 @@ function App(){
  const[showConnectionModal,setShowConnectionModal]=useState(false);
  const[showUsersModal,setShowUsersModal]=useState(false);
  const[stressPrinter,setStressPrinter]=useState(null);
+ const[stressPreset,setStressPreset]=useState(null);
+ const openStressTest=(printer,preset)=>{setStressPreset(preset||null);setStressPrinter(printer)};
  // Dashboard errors go to the maintenance log
  useEffect(()=>{
   if(!authed)return;
@@ -4151,7 +4167,7 @@ function App(){
         onClearBed={handleClearBed}
         onReprint={setReprintPrinter}
         onFirmwareRestart={handleFirmwareRestart}
-        onStressTest={setStressPrinter}
+        onStressTest={openStressTest}
         isAdmin={isAdmin||Boolean(p.canControl)}
        />
       ))}
@@ -4204,6 +4220,7 @@ function App(){
      initialTab={controlTab}
      onRefresh={refresh}
      isAdmin={isAdmin||Boolean(controlPrinter.canControl)}
+     onBedLevelCheck={(isAdmin||controlPrinter.canControl)?printer=>{setControlPrinter(null);openStressTest(printer,'bed')}:undefined}
     />
    )}
 
@@ -4211,6 +4228,7 @@ function App(){
     <StressTestModal
      p={printers.find(x=>x.id===stressPrinter.id)||stressPrinter}
      canControl={isAdmin||Boolean(stressPrinter.canControl)}
+     preset={stressPreset}
      onClose={()=>{setStressPrinter(null);refresh()}}
     />
    )}
