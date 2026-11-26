@@ -13,6 +13,7 @@ import rateLimit from 'express-rate-limit';
 import { createMaintenance, SEVERITIES, CATEGORIES, CHECK_INTERVAL_MS } from './maintenance.js';
 import { createStressTests } from './stresstest.js';
 import { createDiscovery, probeMoonraker, localSubnets } from './discovery.js';
+import { createBambuManager, normalizeBambu, bambuModelName, describePrintError, hmsLink, BAMBU_PORT } from './bambu.js';
 
 process.on('uncaughtException', (err) => {
  console.error('Uncaught Exception:', err);
@@ -102,8 +103,22 @@ const offlineSince=new Map(),offlineAlertSent=new Map();
 const idleSince=new Map(),errorSince=new Map(),pauseSince=new Map();
 const etaSmoothed=new Map();
 // Troubleshooting log, stress tests and LAN discovery (see the modules for details)
-const maintenance=createMaintenance({file:path.join(dataDir,'maintenance_log.json'),getPrinters:()=>printers,getCurrent:id=>current.get(id),validHost:h=>validHost(h)});
+// Bambu Lab printers: one MQTT connection each (see server/bambu.js)
+const bambu=createBambuManager({log:m=>console.log(m)});
+const isBambu=p=>p?.type==='bambu';
+// Never send a printer's access code to the browser
+const publicPrinter=({accessCode,...p})=>({...p,hasAccessCode:Boolean(accessCode)});
+const maintenance=createMaintenance({file:path.join(dataDir,'maintenance_log.json'),getPrinters:()=>printers,getCurrent:id=>current.get(id),validHost:h=>validHost(h),getBambu:id=>bambu.get(id)});
 const stressTests=createStressTests({file:path.join(dataDir,'stress_tests.json'),getPrinter:id=>printers.find(p=>p.id===id),getCurrent:id=>current.get(id),
+ // Bambu printers are driven over MQTT: G-code lines out, temperatures from their reports
+ getDriver:p=>!isBambu(p)?null:{
+  gcode:async script=>bambu.gcode(p,script),
+  query:async()=>{
+   const c=bambu.get(p.id),n=normalizeBambu(p,c);
+   if(!n.connected)throw Error(n.error||'Printer offline');
+   return {extruder:{temperature:n.nozzle,target:n.nozzleTarget,power:0},heater_bed:{temperature:n.bed,target:n.bedTarget,power:0},webhooks:{state:'ready'},print_stats:{state:['printing','paused','runout'].includes(n.status)?n.status:'standby'}};
+  }
+ },
  onFinished:job=>{
   const failed=job.steps.filter(s=>s.status==='fail').map(s=>s.label),warned=job.steps.filter(s=>s.status==='warn').map(s=>s.label);
   const sev=job.verdict==='fail'?'error':job.verdict==='warn'?'warning':'info';
@@ -242,7 +257,7 @@ async function fetchMetadata(endpoint,filename){
 const isConfirmedCompletion=job=>job.status==='completed'&&!String(job.id||'').startsWith(job.printerId+'_live_');
 
 async function syncPrinterHistory(p){
- if(!p.enabled||!validHost(p.host)||!p.port)return;
+ if(isBambu(p)||!p.enabled||!validHost(p.host)||!p.port)return;
  try{
   const r=await fetch('http://'+p.host+':'+p.port+'/server/history/list?limit=150',{signal:AbortSignal.timeout(4500)});
   if(!r.ok)return;
@@ -650,7 +665,70 @@ function normalize(p,body,meta,compInfo,isKlippyShutdown,shutdownReason,latestJo
  };
 }
 
+// ---- Bambu Lab status, alerts and production history ---------------------------
+const bambuJobs=new Map(),bambuHmsSeen=new Map();
+function recordBambuJob(p,job,status,next){
+ const id=p.id+'_bambu_'+Date.parse(job.startedAt);
+ if(allJobs.some(j=>j.id===id))return;
+ const dur=Math.max(0,Math.round((Date.now()-Date.parse(job.startedAt))/1000));
+ allJobs.push({id,jobId:id,printerId:p.id,printerName:p.name,file:job.file,status,isCompleted:status==='completed',isFailed:status!=='completed',
+  startedAt:job.startedAt,completedAt:new Date().toISOString(),duration:dur,totalDuration:dur,filamentUsed:0});
+ allJobs.sort((a,b)=>new Date(b.completedAt)-new Date(a.completedAt));
+ if(allJobs.length>4000)allJobs=allJobs.slice(0,4000);
+ save(jobsFile,allJobs);save(completedFile,allJobs.filter(isConfirmedCompletion));
+}
+function scanBambu(p){
+ if(!p.enabled){current.set(p.id,{...p,protocol:'bambu',status:'disabled',connected:false});return}
+ const c=bambu.get(p.id),prev=last.get(p.id);
+ let next=normalizeBambu(p,c);
+ const now=Date.now();
+ if(!next.connected){
+  if(!offlineSince.has(p.id))offlineSince.set(p.id,now);
+  const ms=now-offlineSince.get(p.id);
+  next={...next,file:prev?.file||'',progress:prev?.progress||0,offlineSince:offlineSince.get(p.id),errorSec:Math.round(ms/1000)};
+  if(ms>=5*60*1000&&!offlineAlertSent.get(p.id)){offlineAlertSent.set(p.id,true);record(p.id,'offline',`${p.name}: OFFLINE for >${Math.round(ms/60000)} min (${next.error})`)}
+  current.set(p.id,next);last.set(p.id,next);return;
+ }
+ if(offlineSince.has(p.id)){const alerted=offlineAlertSent.get(p.id);offlineSince.delete(p.id);offlineAlertSent.delete(p.id);if(alerted)record(p.id,'offline',`${p.name}: Back ONLINE (reconnected)`)}
+ const active=['printing','paused','runout'].includes(next.status);
+ let job=bambuJobs.get(p.id);
+ if(active&&next.file&&(!job||job.finished||job.file!==next.file)){
+  job={file:next.file,startedAt:next.startedAt||new Date(now-(next.duration||0)*1000).toISOString(),finished:false};
+  bambuJobs.set(p.id,job);
+  if(c)c.jobStartedAt=job.startedAt;
+  // Don't announce jobs that were already running when the server started
+  if(prev?.connected)record(p.id,'started',`${p.name}: New print started — ${next.file}${next.remainingTime?' · Est. time: '+fmtSec(Math.round(next.remainingTime)):''}`);
+ }
+ if(job&&!next.startedAt)next.startedAt=job.startedAt,next.duration=Math.round((now-Date.parse(job.startedAt))/1000);
+ // A finished job stays "completed" until the bed is cleared on the dashboard
+ const cleared=clearedPrints[p.id];
+ if(next.status==='completed'&&cleared&&Date.parse(cleared.clearedAt)>=(job?.finishedAt||0))next={...next,status:'idle',progress:0};
+ if(prev?.connected&&prev.status!==next.status){
+  const where=[next.progress!=null?Math.round(next.progress)+'%':'',next.layer?'layer '+next.layer+(next.totalLayers?'/'+next.totalLayers:''):''].filter(Boolean).join(' · ');
+  if(next.status==='paused')record(p.id,'paused',`${p.name}: Print PAUSED${next.pauseReason?' ('+next.pauseReason+')':''} — ${next.file||''}${where?' · '+where:''}`);
+  else if(next.status==='runout')record(p.id,'runout',`${p.name}: Filament runout — ${next.pauseReason||'printer paused'} · ${next.file||''}`);
+  else if(['paused','runout'].includes(prev.status)&&next.status==='printing')record(p.id,'resumed',`${p.name}: Print RESUMED — ${next.file||''}`);
+  else if(['completed','cancelled','error'].includes(next.status)&&job&&!job.finished){
+   job.finished=true;job.finishedAt=now;if(c)c.completedAt=new Date(now).toISOString();
+   if(next.status==='completed')record(p.id,'completed',`${p.name}: COMPLETED — ${job.file} (Total: ${formatHoldDuration((now-Date.parse(job.startedAt))/1000)})`);
+   else if(next.status==='cancelled')record(p.id,'cancelled',`${p.name}: Print CANCELLED — ${job.file}`);
+   else record(p.id,'error',`${p.name}: Print FAILED — ${job.file} · ${next.error||'printer error'}`);
+   recordBambuJob(p,job,next.status==='completed'?'completed':next.status==='cancelled'?'cancelled':'failed',next);
+  }
+ }
+ // New health (HMS) codes go to the maintenance log; serious ones also alert
+ const seen=bambuHmsSeen.get(p.id)||new Set(),nowCodes=new Set((next.hms||[]).map(h=>h.code));
+ for(const h of next.hms||[]){
+  if(seen.has(h.code))continue;
+  maintenance.add({printerId:p.id,printerName:p.name,severity:h.severity,category:'firmware',message:`Bambu health alert HMS_${h.code}`,hint:'Look the code up: '+hmsLink(h.code),source:'bambu'});
+  if(['critical','error'].includes(h.severity)&&prev?.connected)record(p.id,'error',`${p.name}: Printer health alert HMS_${h.code} — see ${hmsLink(h.code)}`);
+ }
+ bambuHmsSeen.set(p.id,nowCodes);
+ current.set(p.id,next);last.set(p.id,next);
+}
+
 async function scan(p){
+ if(isBambu(p))return scanBambu(p);
  if(!p.enabled){current.set(p.id,{...p,status:'disabled',connected:false});return}
  if(!validHost(p.host)||!Number.isInteger(p.port)||p.port<1||p.port>65535){current.set(p.id,{...p,status:'error',connected:false,error:'Invalid host or port'});return}
  try{
@@ -1021,7 +1099,7 @@ async function scan(p){
 }
 
 let running=false;
-async function poll(){if(running)return;running=true;try{await Promise.all(printers.map(scan))}finally{running=false}}
+async function poll(){if(running)return;running=true;try{bambu.sync(printers);await Promise.all(printers.map(scan))}finally{running=false}}
 app.disable('x-powered-by');
 app.use(helmet({contentSecurityPolicy:false}));
 app.use(express.json({limit:'40kb'}));app.use(cookieParser());
@@ -1216,6 +1294,15 @@ app.post(['/api/printers/:id/command', '/api/printers/:id/control'],auth,async(r
  if(!ownsPrinter(req.user,p))return res.status(403).json({error:req.user?.role==='member'?'You can only control printers you added':'Guest accounts have view-only access. Printer controls, pausing, stopping, and G-code commands are disabled.'});
  if(stressTests.isRunning(p.id)&&!['emergency_stop','cooldown'].includes(req.body?.action))return res.status(409).json({error:'A stress test is running on this printer. Stop it first.'});
  const {action,gcode}=req.body||{};
+ if(isBambu(p)){
+  try{
+   bambu.command(p,action,gcode);
+   recentCommands.set(p.id,{action,gcode,time:Date.now()});
+   const label=action==='gcode'?(gcode||'G-code'):action==='cancel'?'Stop print':action;
+   record(p.id,'command',`${p.name}: Command [${label}] sent`);
+   return res.json({ok:true,result:'sent'});
+  }catch(e){return res.status(400).json({error:e.message})}
+ }
  let targetPath='',payload=null;
  if(action==='pause')targetPath='/printer/print/pause';
  else if(action==='resume')targetPath='/printer/print/resume';
@@ -1295,6 +1382,7 @@ app.get('/api/printers/:id/files',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host)||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found or disabled'});
  try{
+  if(isBambu(p))return res.status(400).json({error:'The file list is not available for Bambu Lab printers'});
   const r=await fetch(`http://${p.host}:${p.port}/server/files/list?root=gcodes`,{signal:AbortSignal.timeout(6000)});
   if(!r.ok)return res.status(r.status).json({error:'Moonraker HTTP '+r.status});
   const data=await r.json();
@@ -1328,6 +1416,7 @@ app.post('/api/printers/:id/print-file',auth,async(req,res)=>{
   return res.status(400).json({error:'Filename is required'});
  }
 
+ if(isBambu(p))return res.status(400).json({error:'Starting a file is not available for Bambu Lab printers yet. Start it from Bambu Studio or the printer screen.'});
  const name=filename.trim();
  const endpoint=`http://${p.host}:${p.port}`;
  // Moonraker often answers /print/start only after the printer has begun the job
@@ -1371,6 +1460,7 @@ app.get('/api/printers/:id/console',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host)||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found or disabled'});
  try{
+  if(isBambu(p))return res.json({ok:true,logs:[{time:Date.now()/1000,type:'response',message:'// Bambu Lab printers do not share a G-code console over LAN. Commands you send are still delivered.'}]});
   const count=Math.min(100,Math.max(10,Number(req.query.count)||50));
   const r=await fetch(`http://${p.host}:${p.port}/server/gcode_store?count=${count}`,{signal:AbortSignal.timeout(4500)});
   if(!r.ok)return res.status(r.status).json({error:'Moonraker error '+r.status});
@@ -1521,9 +1611,9 @@ app.post('/api/printers/:id/spool',requireControl,(req,res)=>{
 app.get('/api/printers',auth,(req,res)=>{
  let list=printers.map(p=>{
   const c=cameraCache.get(p.id);
-  if(p.enabled&&validHost(p.host)&&(!c||Date.now()-c.checkedAt>60000))void resolveCamera(p).catch(()=>{});
+  if(!isBambu(p)&&p.enabled&&validHost(p.host)&&(!c||Date.now()-c.checkedAt>60000))void resolveCamera(p).catch(()=>{});
   const cur=current.get(p.id)||{...p,status:'connecting',connected:false};
-  return {...cur,camera:publicCamera(c),spool:publicSpool(p.id,cur),stressTestRunning:stressTests.isRunning(p.id),canControl:ownsPrinter(req.user,p)};
+  return {...publicPrinter(cur),camera:publicCamera(c),spool:publicSpool(p.id,cur),stressTestRunning:stressTests.isRunning(p.id),canControl:ownsPrinter(req.user,p)};
  });
  if (req.user && req.user.role !== 'admin') {
   const userPrinters = Array.isArray(req.user.assignedPrinters) ? req.user.assignedPrinters : [];
@@ -1554,7 +1644,7 @@ app.get('/api/events',auth,(req,res)=>{
 });
 
 app.get('/api/config',auth,(req,res)=>{
- let list = printers;
+ let list = printers.map(publicPrinter);
  if (req.user && req.user.role !== 'admin') {
   const userPrinters = Array.isArray(req.user.assignedPrinters) ? req.user.assignedPrinters : [];
   const isAll = userPrinters.includes('*');
@@ -1624,14 +1714,18 @@ app.put('/api/config',requireAdmin,(req,res)=>{
  const incoming=req.body;if(!Array.isArray(incoming)||incoming.length>100)return res.status(400).json({error:'Expected up to 100 printers'});
  const ids=new Set();
  for(const p of incoming){if(!p||typeof p.id!=='string'||!/^[-_a-z0-9]{1,48}$/i.test(p.id)||ids.has(p.id)||typeof p.name!=='string'||!p.name.trim()||p.name.length>80||!validHost(p.host)||!Number.isInteger(p.port)||p.port<1||p.port>65535||typeof p.enabled!=='boolean')return res.status(400).json({error:'Invalid printer configuration'});ids.add(p.id)}
- printers=incoming.map(({id,name,host,port,enabled,ownerEmail})=>({
-  id,
-  name,
-  host,
-  port,
-  enabled,
-  ownerEmail: (typeof ownerEmail==='string'?ownerEmail.trim().toLowerCase():'') || 'admin@neptunemonitor.com'
- }));
+ printers=incoming.map(({id,name,host,port,enabled,ownerEmail,type,serial,accessCode,model})=>{
+  const old=printers.find(x=>x.id===id);
+  const out={id,name,host,port,enabled,ownerEmail:(typeof ownerEmail==='string'?ownerEmail.trim().toLowerCase():'')||'admin@neptunemonitor.com'};
+  if(type==='bambu'||isBambu(old)){
+   out.type='bambu';out.port=BAMBU_PORT;
+   out.serial=typeof serial==='string'&&/^[A-Z0-9]{8,20}$/i.test(serial.trim())?serial.trim().toUpperCase():old?.serial||'';
+   // A blank access code in the form means "keep the saved one"
+   out.accessCode=typeof accessCode==='string'&&accessCode.trim()?accessCode.trim():old?.accessCode||'';
+   out.model=model||old?.model||'';
+  }
+  return out;
+ });
  save(configFile,printers);current.clear();last.clear();metadataCache.clear();void poll();void syncAllHistory();res.json({ok:true});
 });
 
@@ -2013,21 +2107,35 @@ app.post('/api/signup',limitLogin,async(req,res)=>{
 
 // ---- Add / remove a single printer (admins and members) ------------------------
 const lanHostOk=h=>privateIp(h)||/\.local$/i.test(h);
-app.post('/api/printers',requireManager,(req,res)=>{
- const {name,host,port,ownerEmail}=req.body||{};
+app.post('/api/printers',requireManager,async(req,res)=>{
+ const {name,host,port,ownerEmail,type,serial,accessCode,model}=req.body||{};
  const h=typeof host==='string'?host.trim():'';
- const prt=Number(port)||80;
+ const bambuType=type==='bambu';
+ const prt=bambuType?BAMBU_PORT:(Number(port)||80);
+ let bambuInfo=null;
+ if(bambuType){
+  const sn=typeof serial==='string'?serial.trim().toUpperCase():'';
+  const code=typeof accessCode==='string'?accessCode.trim():'';
+  if(!/^[A-Z0-9]{8,20}$/.test(sn))return res.status(400).json({error:'Enter the printer serial number (on the printer: Settings → Device, or on the label)'});
+  if(!/^[A-Za-z0-9]{4,16}$/.test(code))return res.status(400).json({error:'Enter the 8-character Access Code (on the printer: Settings → WLAN / Network)'});
+  if(!validHost(h))return res.status(400).json({error:'Enter a valid IP address'});
+  if(req.user.role!=='admin'&&!lanHostOk(h))return res.status(400).json({error:'Printers must be on the local network (10.x, 172.16-31.x, 192.168.x or .local)'});
+  if(printers.some(p=>p.host===h))return res.status(409).json({error:`${h} is already in the farm`});
+  const t=await bambu.test({host:h,serial:sn,accessCode:code});
+  if(!t.ok)return res.status(400).json({error:t.error});
+  bambuInfo={serial:sn,accessCode:code,model:typeof model==='string'?bambuModelName(model.slice(0,40)):''};
+ }
  if(!validHost(h)||!Number.isInteger(prt)||prt<1||prt>65535)return res.status(400).json({error:'Enter a valid IP address and port'});
  if(req.user.role!=='admin'&&!lanHostOk(h))return res.status(400).json({error:'Printers must be on the local network (10.x, 172.16-31.x, 192.168.x or .local)'});
  const dup=printers.find(p=>p.host===h&&p.port===prt);
  if(dup)return res.status(409).json({error:`${h} is already in the farm as "${dup.name}"`});
  if(printers.length>=100)return res.status(400).json({error:'The farm already has 100 printers'});
  const owner=req.user.role==='admin'?((typeof ownerEmail==='string'&&ownerEmail.trim().toLowerCase())||'admin@neptunemonitor.com'):String(req.user.email).toLowerCase();
- const printer={id:'printer-'+crypto.randomUUID().slice(0,8),name:(typeof name==='string'&&name.trim().slice(0,80))||('Printer '+h),host:h,port:prt,enabled:true,ownerEmail:owner};
+ const printer={id:'printer-'+crypto.randomUUID().slice(0,8),name:(typeof name==='string'&&name.trim().slice(0,80))||((bambuInfo?'Bambu Lab ':'Printer ')+h),host:h,port:prt,enabled:true,ownerEmail:owner,...(bambuInfo?{type:'bambu',...bambuInfo}:{})};
  printers.push(printer);save(configFile,printers);
- record(printer.id,'command',`${printer.name}: Added to the farm (${h}:${prt}) by ${req.user.email}`);
+ record(printer.id,'command',`${printer.name}: Added to the farm (${bambuInfo?'Bambu Lab, ':''}${h}:${prt}) by ${req.user.email}`);
  void poll();void syncPrinterHistory(printer);
- res.json({ok:true,printer});
+ res.json({ok:true,printer:publicPrinter(printer)});
 });
 app.delete('/api/printers/:id',requireControl,(req,res)=>{
  if(stressTests.isRunning(req.printer.id))return res.status(409).json({error:'Stop the stress test first'});
@@ -2055,6 +2163,12 @@ app.post('/api/discovery/probe',requireManager,async(req,res)=>{
  const h=typeof req.body?.host==='string'?req.body.host.trim():'';
  if(!validHost(h))return res.status(400).json({error:'Enter a valid IP address'});
  if(req.user.role!=='admin'&&!lanHostOk(h))return res.status(400).json({error:'Only local network addresses can be checked'});
+ if(req.body?.type==='bambu'){
+  const sn=String(req.body.serial||'').trim().toUpperCase();
+  const t=await bambu.test({host:h,serial:sn,accessCode:String(req.body.accessCode||'').trim()});
+  if(!t.ok)return res.status(400).json({error:t.error});
+  return res.json({ok:true,printer:{host:h,port:BAMBU_PORT,protocol:'bambu',serial:sn,state:String(t.state?.gcode_state||'').toLowerCase()||'ready'}});
+ }
  const ports=Number(req.body?.port)?[Number(req.body.port)]:[80,7125];
  for(const prt of ports){
   const hit=await probeMoonraker(h,prt,4000);
@@ -2148,3 +2262,4 @@ setInterval(()=>void poll(),Math.max(2500,Number(process.env.POLL_MS)||5000));
 void syncAllHistory();
 setInterval(()=>void syncAllHistory(),60000);
 maintenance.start();
+discovery.startPassive();

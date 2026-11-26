@@ -7,7 +7,7 @@ import './monitor.css';
 import './theme.css';
 import './features.css';
 import {api} from './api.js';
-import {MaintenancePage,StressTestModal,AddPrintersPage,reportClientError} from './features.jsx';
+import {MaintenancePage,StressTestModal,AddPrintersPage,AmsChips,reportClientError} from './features.jsx';
 
 function BrandMark(){
  return <svg className="brandMark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -200,7 +200,7 @@ function Login({done,theme,toggleTheme}){
 function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,onFirmwareRestart,onStressTest,isAdmin=true}){
  const [showMore, setShowMore] = useState(false);
  const s=p.status||'connecting';
- const printerUrl=p.host?`http://${p.host}${p.port&&p.port!==80?':'+p.port:''}`:null;
+ const printerUrl=p.host&&p.type!=='bambu'?`http://${p.host}${p.port&&p.port!==80?':'+p.port:''}`:null;
  const isDone=s==='completed';
  const isShutdown = Boolean(
   p.isShutdown ||
@@ -240,7 +240,7 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
  const activeJob = isPrinting || isPaused || hasRunout || isDone;
  const tone = hasRunout || isPaused ? 'amber' : hasIssue ? 'red' : isPrinting ? 'green' : isDone ? 'purple' : 'neutral';
  const detailsId = 'printer-info-' + p.id;
- const canReprint = isAdmin && isDone && p.enabled && Boolean(p.file) && Boolean(onReprint);
+ const canReprint = isAdmin && isDone && p.enabled && Boolean(p.file) && Boolean(onReprint) && p.type!=='bambu';
  const reprintBtn = (cls='') => canReprint && (
   <button type="button" className={'fleetBtn reprintBtn '+cls} onClick={e=>{e.stopPropagation();onReprint(p)}} title={`Print ${p.file} again on ${p.name}`}>
    <RotateCw size={13}/>
@@ -252,14 +252,14 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
   <section className={'monitorRow tone-'+tone+(activeJob&&progressVal>0?' has-charge':'')+(isDone?' charge-complete':'')} style={{'--job-charge':progressVal+'%'}}>
    <div className="monitorSummary">
     <div className="machineMark"><Printer size={19} aria-hidden="true"/></div>
-    <div className="machineName"><h3 title={p.name}>{p.name}</h3><span className="machineState"><i/>{label}</span>{p.enabled&&p.spool&&<SpoolMeter p={p} onClick={onOpenControl?()=>onOpenControl(p,'job'):undefined}/>}</div>
+    <div className="machineName"><h3 title={p.name}>{p.name}</h3><span className="machineState"><i/>{label}</span>{p.enabled&&(p.type==='bambu'?<AmsChips p={p}/>:p.spool&&<SpoolMeter p={p} onClick={onOpenControl?()=>onOpenControl(p,'job'):undefined}/>)}</div>
     <div className="jobBrief"><span title={p.file}>{p.file || 'No active job'}</span>
      {activeJob && <div className="jobMeter"><i style={{width:progressVal+'%'}}/></div>}
     </div>
     <div className="machineTime">{activeJob && <strong>{Math.round(progressVal)}%</strong>}
      {activeJob && !isDone && p.remainingTime != null && <small>{fmtDuration(p.remainingTime)} left</small>}
     </div>
-    {isAdmin&&p.enabled&&onStressTest&&<button type="button" className="infoButton bedLevelQuick" title={'Check how level the bed of '+p.name+' is'} aria-label={'Bed level check for '+p.name} onClick={()=>onStressTest(p,'bed')}><Grid3x3 size={14}/><span>Bed level</span></button>}
+    {isAdmin&&p.enabled&&onStressTest&&p.type!=='bambu'&&<button type="button" className="infoButton bedLevelQuick" title={'Check how level the bed of '+p.name+' is'} aria-label={'Bed level check for '+p.name} onClick={()=>onStressTest(p,'bed')}><Grid3x3 size={14}/><span>Bed level</span></button>}
     <button className="infoButton" aria-label={(showMore?'Less info for ':'More info for ')+p.name} aria-expanded={showMore} aria-controls={detailsId} onClick={()=>setShowMore(v=>!v)}>
      {showMore?'Less info':'More info'}{showMore?<ChevronUp size={14}/>:<ChevronDown size={14}/>}
     </button>
@@ -291,11 +291,11 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
         <i/>
         {hasRunout ? 'Filament Runout' : isShutdown ? 'Printer Shutdown' : effectiveStatus==='completed'?'Print Completed':effectiveStatus==='offline'?'Offline':effectiveStatus==='error'?'Printer error':effectiveStatus==='printing'?'Printing':effectiveStatus==='paused'?'Paused':effectiveStatus==='cancelled'?'Cancelled':effectiveStatus==='leveling'?'Leveling Bed':effectiveStatus==='homing'?'Homing Axes':effectiveStatus==='idle'?'Idle':effectiveStatus}
        </span>
-       {p.enabled&&p.spool&&<SpoolMeter p={p} onClick={onOpenControl?()=>onOpenControl(p,'job'):undefined}/>}
+       {p.enabled&&(p.type==='bambu'?<AmsChips p={p}/>:p.spool&&<SpoolMeter p={p} onClick={onOpenControl?()=>onOpenControl(p,'job'):undefined}/>)}
       </div>
       <h3 className="fleetPrinterName" title={p.name}>{p.name}</h3>
       <div className="fleetSubline">
-       <span>{p.host||'unknown'}{p.enabled?` · Port: ${p.port||80}`:' · Disabled'}</span>
+       <span>{p.host||'unknown'}{p.type==='bambu'?` · Bambu Lab${p.model?' '+p.model:''}`:p.enabled?` · Port: ${p.port||80}`:''}{!p.enabled?' · Disabled':''}</span>
       </div>
      </div>
     </div>
@@ -608,7 +608,7 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
        <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
       </button>
      )}
-     {isAdmin&&p.enabled&&onStressTest&&(
+     {isAdmin&&p.enabled&&onStressTest&&p.type!=='bambu'&&(
       <button className="fleetBtn stress" onClick={()=>onStressTest(p,'bed')} title="Probe the bed and show it as a height map">
        <Grid3x3 size={13}/>
        <span>Bed level</span>
@@ -646,7 +646,7 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
       </div>
       <div className="fleetMobNameCol">
        <h3 className="fleetMobPrinterName" title={p.name}>{p.name}</h3>
-       <span className="fleetMobSubline">{p.host||'unknown'}{p.enabled?` · Port: ${p.port||80}`:' · Disabled'}</span>
+       <span className="fleetMobSubline">{p.host||'unknown'}{p.type==='bambu'?` · Bambu Lab${p.model?' '+p.model:''}`:p.enabled?` · Port: ${p.port||80}`:''}{!p.enabled?' · Disabled':''}</span>
       </div>
      </div>
      <div className="fleetMobPillWrap">
@@ -748,7 +748,7 @@ function PrinterCard({p,isLocal,systemInfo,onOpenControl,onClearBed,onReprint,on
         <span>{p.stressTestRunning?'Testing…':'Stress test'}</span>
        </button>
       )}
-      {isAdmin&&p.enabled&&onStressTest&&(
+      {isAdmin&&p.enabled&&onStressTest&&p.type!=='bambu'&&(
        <button className="fleetBtn stress" onClick={()=>onStressTest(p,'bed')} title="Probe the bed and show it as a height map">
         <Grid3x3 size={13}/>
         <span>Bed level</span>
@@ -2135,7 +2135,7 @@ function RemoteControlModal({p,isLocal,systemInfo,onClose,onRefresh,onBedLevelCh
  const canPause=s==='printing'&&!hasRunout;
  const advancedTabs=[['fan','Filament & fan',Wind],['jog','Motion',Compass],['terminal','Console',Terminal],['elements','Diagnostics',Activity]];
  const primaryTabs=[['job','Current job',Activity],['camera','Camera',Video],['files','Files',Folder],...(isAdmin?[['temp','Heat',Flame]]:[])];
- const printerUrl=p.host?`http://${p.host}${p.port&&p.port!==80?':'+p.port:''}`:null;
+ const printerUrl=p.host&&p.type!=='bambu'?`http://${p.host}${p.port&&p.port!==80?':'+p.port:''}`:null;
 
  return (
   <div className="modalBackdrop" onClick={e=>{if(e.target===e.currentTarget)onClose()}}>
@@ -2304,7 +2304,7 @@ function RemoteControlModal({p,isLocal,systemInfo,onClose,onRefresh,onBedLevelCh
          <button className="chipBtn" disabled={sending} onClick={()=>sendCommand('gcode','G28 Y')}>Home Y</button>
          <button className="chipBtn" disabled={sending} onClick={()=>sendCommand('gcode','G28 Z')}>Home Z</button>
          <button className="chipBtn primary" disabled={sending} style={{background:'rgba(20,184,166,0.18)',borderColor:'rgba(20,184,166,0.45)',color:'#2dd4bf'}} onClick={()=>sendCommand('level',null,'Start Auto Bed Mesh Leveling (BED_MESH_CALIBRATE)? The toolhead will home and probe grid points.')}>Auto Bed Level (Mesh)</button>
-         {onBedLevelCheck&&<button className="chipBtn primary" onClick={()=>onBedLevelCheck(p)}><Grid3x3 size={13}/> Bed level check (heatmap)</button>}
+         {onBedLevelCheck&&p.type!=='bambu'&&<button className="chipBtn primary" onClick={()=>onBedLevelCheck(p)}><Grid3x3 size={13}/> Bed level check (heatmap)</button>}
          <button className="chipBtn warn" disabled={sending} onClick={()=>sendCommand('gcode','M84')}>Motors Off (M84)</button>
         </div>
        </div>
@@ -3308,7 +3308,7 @@ function SettingsPage({list,reload,systemInfo}){
         </label>
         <label className="settingPort">
          Port
-         <input type="number" min="1" max="65535" value={p.port} onChange={e=>edit(i,'port',Number(e.target.value))}/>
+         <input type="number" min="1" max="65535" value={p.port} disabled={p.type==='bambu'} title={p.type==='bambu'?'Bambu Lab printers always use port 8883':undefined} onChange={e=>edit(i,'port',Number(e.target.value))}/>
         </label>
         <label className="settingEmail">
          Assigned Email
@@ -3326,6 +3326,11 @@ function SettingsPage({list,reload,systemInfo}){
         <button title="Remove printer" className="iconButton deleteBtn" onClick={()=>setItems(a=>a.filter((_,j)=>j!==i))}>
          <Trash2 size={16}/>
         </button>
+        {p.type==='bambu'&&<div className="settingBambu">
+         <span className="discBrand bambu">Bambu Lab{p.model?' '+p.model:''}</span>
+         <label>Serial number<input value={p.serial||''} onChange={e=>edit(i,'serial',e.target.value.toUpperCase())} placeholder="Serial number"/></label>
+         <label>Access code<input type="password" autoComplete="off" value={p.accessCode||''} onChange={e=>edit(i,'accessCode',e.target.value)} placeholder={p.hasAccessCode?'•••••••• (saved, type to change)':'Access code'}/></label>
+        </div>}
        </div>
       ))}
 

@@ -233,3 +233,38 @@
  .monitorSummary .bedLevelQuick{grid-column:3;grid-row:1;padding:0 8px;color:var(--accent)}
  .monitorSummary .infoButton:not(.bedLevelQuick){grid-column:4}
 }
+
+/* Bambu Lab in discovery */
+.discBrand{margin-left:8px;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:700;vertical-align:middle;border:1px solid var(--farm-line);color:var(--farm-muted)}
+.discBrand.bambu{color:var(--farm-mint);border-color:color-mix(in srgb,var(--farm-mint) 45%,transparent)}
+.discAdd.bambu{flex-wrap:wrap;justify-content:flex-end}
+.discAdd.bambu input{width:130px}
+.discCardErr{grid-column:1/-1;margin:0;font-size:12.5px;color:var(--ft-bad)}
+.discTypePick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.discTypePick label{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:1px solid var(--farm-line);border-radius:10px;cursor:pointer;background:var(--farm-raised)}
+.discTypePick label.is-active{border-color:var(--farm-accent);box-shadow:0 0 0 1px var(--farm-accent) inset}
+.discTypePick input{position:absolute;opacity:0;pointer-events:none}
+.discTypePick label:has(input:focus-visible){outline:2px solid var(--farm-accent);outline-offset:2px}
+.discTypePick strong{font-size:13.5px;color:var(--farm-ink)}
+.discTypePick small{font-size:12px;color:var(--farm-muted)}
+.discManualRow label:nth-child(n+3) input{width:150px}
+.bambuHelp{border:1px solid var(--farm-line);border-radius:12px;background:var(--farm-panel);padding:10px 14px;font-size:13px;color:var(--farm-ink)}
+.bambuHelp summary{cursor:pointer;font-weight:700;display:flex;align-items:center;gap:7px}
+.bambuHelp ol{margin:10px 0 6px;padding-left:20px;display:grid;gap:5px}
+.bambuHelp p{margin:0;color:var(--farm-muted);font-size:12.5px}
+@media (max-width:760px){
+ .discAdd.bambu input{flex:1 1 120px;width:auto}
+ .discTypePick{grid-template-columns:minmax(0,1fr)}
+ .discManualRow label input,.discManualRow label:first-child input,.discManualRow label:nth-child(n+3) input{width:100%}
+ .discManualRow label{flex:1 1 140px}
+}
+.amsChips{display:inline-flex;flex-wrap:wrap;gap:4px;margin-left:6px;vertical-align:middle}
+.amsChip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid var(--farm-line);background:var(--farm-raised);font-size:11px;font-weight:600;color:var(--farm-ink);white-space:nowrap}
+.amsChip i{width:10px;height:10px;border-radius:50%;box-shadow:0 0 0 1px var(--farm-line-strong,var(--farm-line))}
+.amsChip b{font-weight:700;color:var(--farm-muted);font-variant-numeric:tabular-nums}
+.amsChip.is-low{border-color:color-mix(in srgb,var(--ft-bad) 50%,transparent)}
+.amsChip.is-low b{color:var(--ft-bad)}
+.discManualRow label.wide input{width:170px}
+.settingRow .settingBambu{grid-column:2/-1;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+.settingRow .settingBambu label{flex:1 1 180px}
+.settingRow .settingBambu .discBrand{margin:0 0 8px}

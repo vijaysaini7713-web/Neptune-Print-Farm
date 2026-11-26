@@ -11,6 +11,7 @@
 // that stays offline doesn't flood the log.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { hmsLink, describePrintError, isCancelCode } from './bambu.js';
 
 export const SEVERITIES = ['info', 'warning', 'error', 'critical'];
 export const CATEGORIES = ['console', 'connection', 'temperature', 'firmware', 'storage', 'host', 'app', 'stress-test', 'alert'];
@@ -31,7 +32,7 @@ const CONSOLE_PATTERNS = [
 const CONSOLE_IGNORE = /Unknown command:"(T0|SAVE_VARIABLE|RUN_SHELL_COMMAND|CLEAR_LAST_FILE)"|EXCLUDE_OBJECT_END .* does not match/i;
 const LOW_DISK_BYTES = 500 * 1024 * 1024;
 
-export function createMaintenance({ file, getPrinters, getCurrent, validHost }) {
+export function createMaintenance({ file, getPrinters, getCurrent, validHost, getBambu }) {
  let entries = [];
  try { entries = JSON.parse(fs.readFileSync(file, 'utf8')); if (!Array.isArray(entries)) entries = []; } catch {}
  let saveTimer = null;
@@ -80,9 +81,36 @@ export function createMaintenance({ file, getPrinters, getCurrent, validHost }) 
   return (await r.json())?.result;
  }
 
+ // Bambu Lab: connection, health (HMS) codes, print errors, Wi-Fi and firmware
+ function checkBambu(p) {
+  const base = { printerId: p.id, printerName: p.name };
+  let found = 0;
+  const flag = e => { if (add({ ...base, ...e })) found++; };
+  const c = getBambu?.(p.id);
+  if (!c || !c.connected) {
+   flag({ severity: 'error', category: 'connection', message: `Not connected to the Bambu Lab printer at ${p.host}: ${c?.error || 'no connection yet'}`, hint: 'Check the printer is on and in LAN mode, Developer Mode is on (newer firmware), and the access code has not changed.' });
+   return found;
+  }
+  const ageMin = (Date.now() - c.lastMessageAt) / 60000;
+  if (ageMin > 3) flag({ severity: 'warning', category: 'connection', message: `No status from the printer for ${Math.round(ageMin)} min` });
+  const s = c.state || {};
+  for (const h of Array.isArray(s.hms) ? s.hms : []) {
+   const a = (Number(h.attr) >>> 0).toString(16).toUpperCase().padStart(8, '0'), k = (Number(h.code) >>> 0).toString(16).toUpperCase().padStart(8, '0');
+   const code = `${a.slice(0, 4)}_${a.slice(4)}_${k.slice(0, 4)}_${k.slice(4)}`;
+   const sev = { 1: 'critical', 2: 'error', 3: 'warning', 4: 'info' }[(Number(h.code) >>> 16) & 0xff] || 'warning';
+   flag({ severity: sev, category: 'firmware', message: `Bambu health alert HMS_${code}`, hint: 'Look the code up: ' + hmsLink(code) });
+  }
+  if (s.print_error && !isCancelCode(s.print_error)) flag({ severity: 'error', category: 'console', message: describePrintError(s.print_error) });
+  const dbm = parseInt(String(s.wifi_signal || ''), 10);
+  if (dbm && dbm < -75) flag({ severity: 'warning', category: 'connection', message: `Weak Wi-Fi signal on the printer (${dbm} dBm)`, hint: 'Move the router/access point closer or use a wired connection.' });
+  if (s.upgrade_state?.new_version_state === 1) flag({ severity: 'info', category: 'firmware', message: 'A firmware update is available for this printer' });
+  return found;
+ }
+
  async function checkPrinter(p) {
   const base = { printerId: p.id, printerName: p.name };
   if (!p.enabled) return 0;
+  if (p.type === 'bambu') return checkBambu(p);
   if (!validHost(p.host)) { add({ ...base, severity: 'error', category: 'connection', message: `Invalid IP/host "${p.host}" in printer settings`, hint: 'Fix the address in Printer settings.' }); return 1; }
   let found = 0;
   const flag = e => { if (add({ ...base, ...e })) found++; };

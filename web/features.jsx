@@ -171,11 +171,12 @@ export function MaintenancePage({printers,canEdit,onOpenStressTest}){
 
 // ---- Stress test ---------------------------------------------------------------
 export function StressTestModal({p,onClose,canControl,preset}){
- const bedOnly=preset==='bed';
+ const isBambu=p.type==='bambu';
+ const bedOnly=preset==='bed'&&!isBambu;
  const [state,setState]=useState(null);
  const [err,setErr]=useState('');
  const [view,setView]=useState('setup');
- const [opts,setOpts]=useState({axes:!bedOnly,temps:!bedOnly,mesh:'probe',nozzleTarget:200,bedTarget:60});
+ const [opts,setOpts]=useState({axes:!bedOnly&&!isBambu,temps:!bedOnly,mesh:isBambu?'off':'probe',nozzleTarget:200,bedTarget:60});
  const [confirmed,setConfirmed]=useState(false);
  const [busy,setBusy]=useState(false);
  const job=state?.job;
@@ -234,29 +235,30 @@ export function StressTestModal({p,onClose,canControl,preset}){
     {err&&<div className="ftNotice is-error" role="alert">{err}</div>}
     {!state&&!err&&<p className="ftEmpty">Loading…</p>}
     {state&&view==='setup'&&!running&&<>
-     <p className="ftLead">{bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. You can add the movement and heater tests below.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
+     <p className="ftLead">{isBambu?<>Heats the nozzle and bed, measures how long they take to reach the target and how steady they stay, and grades each <b>pass</b>, <b>check</b> or <b>fail</b>.</>:bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. You can add the movement and heater tests below.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
+     {isBambu&&<div className="ftNotice">Bambu Lab printers don’t share axis positions or the bed mesh over the local network, so only the <b>heater test</b> can run. Use the printer’s own calibration for motion and bed levelling.</div>}
      <fieldset className="stressOptions">
       <legend>What to test</legend>
-      <label className="stressOpt"><input type="checkbox" checked={opts.axes} onChange={e=>setOpts(o=>({...o,axes:e.target.checked}))}/>
-       <span><Move size={16}/><strong>X / Y / Z movement</strong><small>Homes all axes, moves each across its full range, checks endstops</small></span></label>
+      {!isBambu&&<label className="stressOpt"><input type="checkbox" checked={opts.axes} onChange={e=>setOpts(o=>({...o,axes:e.target.checked}))}/>
+       <span><Move size={16}/><strong>X / Y / Z movement</strong><small>Homes all axes, moves each across its full range, checks endstops</small></span></label>}
       <label className="stressOpt"><input type="checkbox" checked={opts.temps} onChange={e=>setOpts(o=>({...o,temps:e.target.checked}))}/>
        <span><Thermometer size={16}/><strong>Hotend &amp; bed temperature</strong><small>Time to reach target, then holds {state.limits.holdSec} s to measure stability</small></span></label>
       {opts.temps&&<div className="stressTargets">
        <label>Nozzle °C<input type="number" min="150" max="260" value={opts.nozzleTarget} onChange={e=>setOpts(o=>({...o,nozzleTarget:Number(e.target.value)}))}/></label>
        <label>Bed °C<input type="number" min="40" max="100" value={opts.bedTarget} onChange={e=>setOpts(o=>({...o,bedTarget:Number(e.target.value)}))}/></label>
       </div>}
-      <div className="stressOpt"><span><Grid3x3 size={16}/><strong>Bed level</strong><small>Shows the mesh as a height map so high and low spots are easy to see</small></span>
+      {!isBambu&&<div className="stressOpt"><span><Grid3x3 size={16}/><strong>Bed level</strong><small>Shows the mesh as a height map so high and low spots are easy to see</small></span>
        <select aria-label="Bed level test" value={opts.mesh} onChange={e=>setOpts(o=>({...o,mesh:e.target.value}))}>
         <option value="probe">Probe a new mesh</option><option value="saved">Use the saved mesh (no movement)</option><option value="off">Skip</option>
-       </select></div>
+       </select></div>}
      </fieldset>
      <div className="stressThresholds">
       <strong>Pass / check / fail limits</strong>
-      <span>Homing ≤ {state.limits.homeSec.pass} s / {state.limits.homeSec.warn} s</span>
+      {!isBambu&&<span>Homing ≤ {state.limits.homeSec.pass} s / {state.limits.homeSec.warn} s</span>}
       <span>Nozzle heat-up ≤ {state.limits.nozzleHeatSec.pass} s / {state.limits.nozzleHeatSec.warn} s</span>
       <span>Bed heat-up ≤ {state.limits.bedHeatSec.pass} s / {state.limits.bedHeatSec.warn} s</span>
       <span>Temperature stability ±{state.limits.tempStabilityC.pass} °C / ±{state.limits.tempStabilityC.warn} °C</span>
-      <span>Bed flatness ≤ {state.limits.meshRangeMm.pass} mm / {state.limits.meshRangeMm.warn} mm</span>
+      {!isBambu&&<span>Bed flatness ≤ {state.limits.meshRangeMm.pass} mm / {state.limits.meshRangeMm.warn} mm</span>}
      </div>
      {(moves||opts.temps)&&<div className="stressWarning" role="note">
       <ShieldAlert size={18}/>
@@ -414,12 +416,14 @@ export function BedMeshHeatmap({mesh}){
 export function AddPrintersPage({isLocal,isAdmin,user,onAdded,printerCount}){
  const [scan,setScan]=useState(null);
  const [err,setErr]=useState('');
- const [names,setNames]=useState({});
+ const [form,setForm]=useState({}); // per found printer: {name, serial, accessCode}
  const [adding,setAdding]=useState('');
  const [added,setAdded]=useState({});
- const [manual,setManual]=useState({host:'',port:''});
+ const [cardErr,setCardErr]=useState({});
+ const [manual,setManual]=useState({type:'moonraker',host:'',port:'',serial:'',accessCode:'',name:''});
  const [probe,setProbe]=useState(null);
  const [probing,setProbing]=useState(false);
+ const [manualErr,setManualErr]=useState('');
  const timer=useRef(null);
 
  async function poll(){
@@ -439,46 +443,70 @@ export function AddPrintersPage({isLocal,isAdmin,user,onAdded,printerCount}){
   return()=>clearTimeout(timer.current);
  },[isLocal]);
 
+ const keyOf=f=>f.host+':'+f.port;
+ const val=(f,k,dflt='')=>form[keyOf(f)]?.[k]??dflt;
+ const setVal=(f,k,v)=>setForm(x=>({...x,[keyOf(f)]:{...x[keyOf(f)],[k]:v}}));
+
  async function add(f){
-  const key=f.host+':'+f.port;
-  setAdding(key);setErr('');
+  const key=keyOf(f);
+  setAdding(key);setErr('');setCardErr(x=>({...x,[key]:''}));
   try{
-   const r=await api('/printers',{method:'POST',body:JSON.stringify({host:f.host,port:f.port,name:names[key]??defaultName(f)})});
+   const body=f.protocol==='bambu'
+    ?{type:'bambu',host:f.host,serial:val(f,'serial',f.serial),accessCode:val(f,'accessCode'),model:f.model||f.modelCode||'',name:val(f,'name',defaultName(f))}
+    :{host:f.host,port:f.port,name:val(f,'name',defaultName(f))};
+   const r=await api('/printers',{method:'POST',body:JSON.stringify(body)});
    setAdded(a=>({...a,[key]:r.printer.name}));
    onAdded?.();
-  }catch(e){setErr(e.message)}finally{setAdding('')}
+  }catch(e){setCardErr(x=>({...x,[key]:e.message}))}finally{setAdding('')}
  }
  async function check(e){
   e.preventDefault();
-  setProbing(true);setProbe(null);setErr('');
-  try{setProbe((await api('/discovery/probe',{method:'POST',body:JSON.stringify({host:manual.host.trim(),port:Number(manual.port)||undefined})})).printer)}
-  catch(e){setErr(e.message)}finally{setProbing(false)}
+  setProbing(true);setProbe(null);setManualErr('');
+  try{
+   if(manual.type==='bambu'){
+    // Bambu: log in with the access code and add straight away
+    const r=await api('/printers',{method:'POST',body:JSON.stringify({type:'bambu',host:manual.host.trim(),serial:manual.serial.trim(),accessCode:manual.accessCode.trim(),name:manual.name.trim()})});
+    setProbe({host:manual.host.trim(),port:8883,protocol:'bambu',serial:manual.serial.trim().toUpperCase(),state:'connected'});
+    setAdded(a=>({...a,[manual.host.trim()+':8883']:r.printer.name}));
+    setManual(m=>({...m,accessCode:''}));
+    onAdded?.();
+   }else{
+    setProbe((await api('/discovery/probe',{method:'POST',body:JSON.stringify({host:manual.host.trim(),port:Number(manual.port)||undefined})})).printer);
+   }
+  }catch(e){setManualErr(e.message)}finally{setProbing(false)}
  }
  const found=scan?.found||[];
  const pct=scan?.total?Math.round(scan.scanned/scan.total*100):0;
- const newOnes=found.filter(f=>!f.added&&!added[f.host+':'+f.port]);
+ const newOnes=found.filter(f=>!f.added&&!added[keyOf(f)]);
+ const bambuFound=found.some(f=>f.protocol==='bambu');
 
  const card=f=>{
-  const key=f.host+':'+f.port;
+  const key=keyOf(f);
   const done=added[key]||f.added;
-  return <article key={key} className={'discCard'+(done?' is-added':'')}>
+  const isBambu=f.protocol==='bambu';
+  return <article key={key} className={'discCard'+(done?' is-added':'')+(isBambu?' is-bambu':'')}>
    <span className="discIcon"><Printer size={18}/></span>
    <div className="discInfo">
-    <strong>{f.host}<small>:{f.port}</small></strong>
-    <span>{f.hostname||'Klipper printer'} · {f.state==='ready'?'Ready':f.state}{f.buildVolume?' · '+f.buildVolume:''}</span>
-    <small>Moonraker {f.moonrakerVersion||'—'} · Klipper {f.klipperVersion&&f.klipperVersion!=='?'?f.klipperVersion.split('-')[0]:'—'}</small>
+    <strong>{f.host}{!isBambu&&<small>:{f.port}</small>}<span className={'discBrand '+(isBambu?'bambu':'klipper')}>{isBambu?'Bambu Lab':'Klipper'}</span></strong>
+    {isBambu
+     ?<><span>{[f.model||f.modelCode||'Bambu Lab printer',f.hostname,f.state].filter(Boolean).join(' · ')}</span><small>{f.serial?'Serial '+f.serial:'Serial not announced: enter it below'}{f.firmware?' · firmware '+f.firmware:''}</small></>
+     :<><span>{f.hostname||'Klipper printer'} · {f.state==='ready'?'Ready':f.state}{f.buildVolume?' · '+f.buildVolume:''}</span>
+      <small>Moonraker {f.moonrakerVersion||'—'} · Klipper {f.klipperVersion&&f.klipperVersion!=='?'?f.klipperVersion.split('-')[0]:'—'}</small></>}
    </div>
    {done?<span className="discAdded"><Check size={14}/>{added[key]?`Added as ${added[key]}`:f.added.mine?`In your fleet: ${f.added.name}`:'Already in the farm'}</span>
-    :<div className="discAdd">
-     <input aria-label={'Name for '+f.host} value={names[key]??defaultName(f)} onChange={e=>setNames(n=>({...n,[key]:e.target.value}))}/>
-     <button className="ftBtn primary" disabled={adding===key} onClick={()=>add(f)}><Plus size={14}/>{adding===key?'Adding…':'Add'}</button>
+    :<div className={'discAdd'+(isBambu?' bambu':'')}>
+     <input aria-label={'Name for '+f.host} placeholder="Name" value={val(f,'name',defaultName(f))} onChange={e=>setVal(f,'name',e.target.value)}/>
+     {isBambu&&!f.serial&&<input aria-label={'Serial number for '+f.host} placeholder="Serial number" value={val(f,'serial')} onChange={e=>setVal(f,'serial',e.target.value.toUpperCase())}/>}
+     {isBambu&&<input aria-label={'Access code for '+f.host} placeholder="Access code" autoComplete="off" value={val(f,'accessCode')} onChange={e=>setVal(f,'accessCode',e.target.value)}/>}
+     <button className="ftBtn primary" disabled={adding===key||(isBambu&&(!val(f,'accessCode')||!(f.serial||val(f,'serial'))))} onClick={()=>add(f)}><Plus size={14}/>{adding===key?(isBambu?'Connecting…':'Adding…'):'Add'}</button>
     </div>}
+   {cardErr[key]&&<p className="discCardErr" role="alert">{cardErr[key]}</p>}
   </article>;
  };
 
  return <section className="ftPage discPage">
   <div className="monitorTitle">
-   <div><h1>Add printers</h1><p>{isLocal?'LAN mode: the farm scans your local network for Klipper printers':'The farm host scans its local network for Klipper printers'}</p></div>
+   <div><h1>Add printers</h1><p>{isLocal?'LAN mode: the farm scans your local network for Klipper and Bambu Lab printers':'The farm host scans its local network for Klipper and Bambu Lab printers'}</p></div>
    <button className="ftBtn primary" onClick={()=>startScan(true)} disabled={scan?.status==='scanning'}><Radar size={15} className={scan?.status==='scanning'?'spin':''}/>{scan?.status==='scanning'?'Scanning…':'Scan again'}</button>
   </div>
   {user?.farmId&&<div className="farmIdCard">
@@ -493,25 +521,58 @@ export function AddPrintersPage({isLocal,isAdmin,user,onAdded,printerCount}){
    </>:scan?.status==='done'?<span>{scan.error||<>Found <b>{found.length}</b> printer{found.length===1?'':'s'} on {scan.subnets?.map(s=>s.prefix).join(', ')||'the network'}{newOnes.length?<> · <b>{newOnes.length}</b> not added yet</>:''} · {ago(scan.finishedAt)}</>}</span>
    :<span>Not scanned yet. Press <b>Scan again</b> to look for printers.</span>}
   </div>
+  {bambuFound&&<BambuHelp/>}
   <div className="discList">
    {found.map(card)}
-   {scan?.status==='done'&&!found.length&&!scan.error&&<p className="ftEmpty">No Klipper/Moonraker printers answered. Check they are switched on and on the same network, or add one by IP below.</p>}
+   {scan?.status==='done'&&!found.length&&!scan.error&&<p className="ftEmpty">No printers answered. Check they are switched on and on the same network, or add one by IP below.</p>}
   </div>
   <form className="discManual" onSubmit={check}>
    <h2><ScanSearch size={16}/> Add by IP address</h2>
-   <p>Use this if a printer is on another subnet or did not show up. Neptune 4 printers use port 80, other Klipper printers 7125.</p>
+   <div className="discTypePick" role="radiogroup" aria-label="Printer type">
+    {[['moonraker','Klipper / Moonraker','Neptune 4, Voron, Sovol, Fluidd/Mainsail printers'],['bambu','Bambu Lab','X1, P1, A1, H2 series']].map(([v,label,sub])=>
+     <label key={v} className={manual.type===v?'is-active':''}><input type="radio" name="ptype" value={v} aria-label={label} checked={manual.type===v} onChange={()=>{setManual(m=>({...m,type:v}));setProbe(null)}}/><strong>{label}</strong><small>{sub}</small></label>)}
+   </div>
+   {manual.type==='bambu'&&!bambuFound&&<BambuHelp/>}
    <div className="discManualRow">
     <label>IP address<input required placeholder="e.g. 192.168.1.50" value={manual.host} onChange={e=>setManual(m=>({...m,host:e.target.value}))}/></label>
-    <label>Port<input type="number" min="1" max="65535" placeholder="auto" value={manual.port} onChange={e=>setManual(m=>({...m,port:e.target.value}))}/></label>
-    <button className="ftBtn" disabled={probing||!manual.host.trim()}><Wifi size={14}/>{probing?'Checking…':'Check printer'}</button>
+    {manual.type==='bambu'?<>
+     <label className="wide">Serial number<input required placeholder="e.g. 01S00C123456789" value={manual.serial} onChange={e=>setManual(m=>({...m,serial:e.target.value.toUpperCase()}))}/></label>
+     <label>Access code<input required autoComplete="off" placeholder="8 characters" value={manual.accessCode} onChange={e=>setManual(m=>({...m,accessCode:e.target.value}))}/></label>
+     <label>Name<input placeholder="optional" value={manual.name} onChange={e=>setManual(m=>({...m,name:e.target.value}))}/></label>
+    </>:<label>Port<input type="number" min="1" max="65535" placeholder="auto" value={manual.port} onChange={e=>setManual(m=>({...m,port:e.target.value}))}/></label>}
+    <button className="ftBtn" disabled={probing||!manual.host.trim()||(manual.type==='bambu'&&(!manual.serial.trim()||!manual.accessCode.trim()))}><Wifi size={14}/>{probing?(manual.type==='bambu'?'Connecting…':'Checking…'):(manual.type==='bambu'?'Connect & add':'Check printer')}</button>
    </div>
+   {manualErr&&<div className="ftNotice is-error" role="alert">{manualErr}</div>}
    {probe&&<div className="discList">{card(probe)}</div>}
   </form>
   {!isAdmin&&<p className="ftFoot">Printers you add belong to your account. The farm admin can see every printer.</p>}
  </section>;
 }
+
+// Where to find what a Bambu Lab printer needs
+function BambuHelp(){
+ return <details className="bambuHelp">
+  <summary><Info size={15}/> Connecting a Bambu Lab printer: what you need</summary>
+  <ol>
+   <li><b>Access code:</b> on the printer screen open <b>Settings → WLAN</b> (X1/H2: <b>Settings → Network</b>). The 8-character <b>Access Code</b> is shown there.</li>
+   <li><b>Serial number:</b> <b>Settings → Device</b> (or the sticker on the printer). Usually filled in automatically when the printer is found by the scan.</li>
+   <li><b>LAN mode:</b> switch on <b>LAN Only Mode</b>. On newer firmware also switch on <b>Developer Mode</b>, or the printer refuses third-party apps.</li>
+  </ol>
+  <p>The farm then shows live status, progress, temperatures, layers and AMS info, and can pause, resume or stop prints. Starting files, the camera and the bed-level heatmap are not available for Bambu printers.</p>
+ </details>;
+}
 const defaultName=f=>{
  const h=String(f.hostname||'');
- const last=f.host.split('.').pop();
+ const last=String(f.host).split('.').pop();
+ if(f.protocol==='bambu')return (h||('Bambu '+(f.model||'Lab')))+' · '+last;
  return (h&&!/^(mkspi|localhost|raspberrypi)$/i.test(h)?h:'Neptune')+' · '+last;
 };
+
+// AMS trays of a Bambu Lab printer: colour, material and % left (low trays flagged)
+export function AmsChips({p}){
+ const trays=(p.ams||[]).flatMap(u=>u.trays.map(t=>({...t,unit:u.id}))).filter(t=>t.type||t.color);
+ if(!trays.length)return null;
+ return <span className="amsChips" aria-label="AMS filament">{trays.map(t=><span key={t.unit+'-'+t.id} className={'amsChip'+(t.remain!=null&&t.remain<=15?' is-low':'')} title={'AMS '+(t.unit+1)+' slot '+(t.id+1)+': '+(t.type||'?')+(t.remain!=null?', '+t.remain+'% left':'')}>
+  <i style={{background:t.color||'transparent'}}/>{t.type||'?'}{t.remain!=null&&<b>{t.remain}%</b>}
+ </span>)}</span>;
+}

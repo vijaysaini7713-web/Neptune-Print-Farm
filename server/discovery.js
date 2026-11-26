@@ -1,9 +1,14 @@
 // LAN printer discovery.
-// Scans the farm host's own local subnets for Moonraker (Klipper) printers, the
-// one printer API this app talks to. Each address is probed on the ports
-// Moonraker is usually served on: 80 (nginx, Neptune 4 / Fluidd images) and 7125
-// (plain Moonraker). Only read-only GET /printer/info and /server/info are sent.
+// Klipper: scans the farm host's own local subnets for Moonraker on ports 80
+// (nginx, Neptune 4 / Fluidd images) and 7125 (plain Moonraker). Only read-only
+// GET /printer/info and /server/info are sent.
+// Bambu Lab: printers announce themselves with SSDP on UDP port 2021 (serial,
+// model, name). A passive listener collects those; the sweep also checks TCP
+// port 8883 (Bambu's MQTT port) so printers that stay quiet still show up.
 import os from 'node:os';
+import dgram from 'node:dgram';
+import net from 'node:net';
+import { bambuModelName } from './bambu.js';
 
 const PORTS = [80, 7125];
 const PROBE_TIMEOUT_MS = 1500;
@@ -67,6 +72,27 @@ export async function probeMoonraker(host, port, timeout = PROBE_TIMEOUT_MS) {
  };
 }
 
+// Is a TCP port open? (used for Bambu's MQTT port 8883)
+function portOpen(host, port, timeout = 1200) {
+ return new Promise(resolve => {
+  const sock = net.connect({ host, port });
+  const done = ok => { sock.destroy(); resolve(ok); };
+  sock.setTimeout(timeout, () => done(false));
+  sock.once('connect', () => done(true));
+  sock.once('error', () => done(false));
+ });
+}
+
+// Parse a Bambu SSDP NOTIFY / response into {host, serial, model, name}
+function parseBambuSsdp(text, from) {
+ if (!/bambu/i.test(text)) return null;
+ const h = {};
+ for (const line of text.split(/\r?\n/)) { const i = line.indexOf(':'); if (i > 0) h[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim(); }
+ const host = (h.location || from || '').replace(/^https?:\/\//, '').split(/[:/]/)[0];
+ if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return null;
+ return { host, serial: (h.usn || '').replace(/^uuid:/i, '').split('::')[0].toUpperCase(), modelCode: h['devmodel.bambu.com'] || '', name: h['devname.bambu.com'] || '', connect: h['devconnect.bambu.com'] || '', bind: h['devbind.bambu.com'] || '', version: h['devversion.bambu.com'] || '' };
+}
+
 async function pool(items, limit, fn) {
  let i = 0;
  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -78,6 +104,38 @@ async function pool(items, limit, fn) {
 export function createDiscovery({ onLog } = {}) {
  let state = { status: 'idle', startedAt: null, finishedAt: null, scanned: 0, total: 0, subnets: [], found: [], error: null };
  let running = null;
+ const ssdpSeen = new Map(); // host -> Bambu announcement
+ let ssdpSock = null;
+
+ // Listen for Bambu SSDP announcements in the background (UDP 2021)
+ function startPassive() {
+  if (ssdpSock) return;
+  try {
+   const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+   sock.on('message', (buf, rinfo) => {
+    const d = parseBambuSsdp(buf.toString('utf8'), rinfo.address);
+    if (d) ssdpSeen.set(d.host, { ...d, seenAt: Date.now() });
+   });
+   sock.on('error', () => { try { sock.close(); } catch {} ssdpSock = null; });
+   sock.bind(2021, () => {
+    try { sock.setBroadcast(true); } catch {}
+    for (const s of localSubnets()) { try { sock.addMembership('239.255.255.250', s.hostIp); } catch {} }
+   });
+   ssdpSock = sock;
+  } catch {}
+ }
+ // Ask Bambu printers to announce themselves now
+ function ssdpSearch() {
+  if (!ssdpSock) return;
+  const msg = Buffer.from('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 3\r\nST: urn:bambulab-com:device:3dprinter:1\r\n\r\n');
+  for (const [addr, port] of [['239.255.255.250', 1990], ['239.255.255.250', 2021], ['255.255.255.255', 2021]]) {
+   try { ssdpSock.send(msg, port, addr); } catch {}
+  }
+ }
+ function bambuEntry(host, d) {
+  return { host, port: 8883, protocol: 'bambu', hostname: d?.name || '', serial: d?.serial || '', model: bambuModelName(d?.modelCode) || '', modelCode: d?.modelCode || '',
+   state: d ? (/lan/i.test(d.connect) ? 'LAN mode' : d.connect ? 'Cloud mode' : 'found') : 'port 8883 open', klipperVersion: '', moonrakerVersion: '', buildVolume: '', firmware: d?.version || '', seenAt: new Date().toISOString() };
+ }
 
  async function run() {
   const subnets = localSubnets();
@@ -92,6 +150,19 @@ export function createDiscovery({ onLog } = {}) {
    return state;
   }
   const byHost = new Map();
+  startPassive();
+  ssdpSearch();
+  const publish = () => { state.found = [...byHost.values()].sort((a, b) => ipNum(a.host) - ipNum(b.host)); };
+  const addBambu = (host, d) => { if (!byHost.has(host) || (d && !byHost.get(host).serial)) { byHost.set(host, bambuEntry(host, d)); publish(); } };
+  for (const [host, d] of ssdpSeen) if (Date.now() - d.seenAt < 15 * 60 * 1000) addBambu(host, d);
+  // Bambu MQTT port on every address of the subnets
+  const bambuHosts = [...new Set(targets.map(t => t.host))];
+  state.total += bambuHosts.length;
+  const bambuSweep = pool(bambuHosts, CONCURRENCY, async host => {
+   const open = await portOpen(host, 8883);
+   state.scanned++;
+   if (open && !byHost.has(host)) addBambu(host, ssdpSeen.get(host));
+  });
   await pool(targets, CONCURRENCY, async ({ host, port }) => {
    const hit = await probeMoonraker(host, port);
    state.scanned++;
@@ -99,8 +170,13 @@ export function createDiscovery({ onLog } = {}) {
    // One entry per IP. Prefer port 80 (what Neptune printers and Fluidd use).
    const prev = byHost.get(host);
    if (!prev || (prev.port !== 80 && port === 80)) byHost.set(host, hit);
-   state.found = [...byHost.values()].sort((a, b) => ipNum(a.host) - ipNum(b.host));
+   publish();
   });
+  await bambuSweep;
+  // Late SSDP answers
+  ssdpSearch();
+  await new Promise(r => setTimeout(r, 2500));
+  for (const [host, d] of ssdpSeen) if (Date.now() - d.seenAt < 15 * 60 * 1000) addBambu(host, d);
   state = { ...state, status: 'done', finishedAt: new Date().toISOString() };
   onLog?.(`LAN scan finished: ${state.found.length} printer(s) found on ${subnets.map(s => s.prefix + '.0/24').join(', ')}`);
   return state;
@@ -108,6 +184,7 @@ export function createDiscovery({ onLog } = {}) {
 
  return {
   get state() { return state; },
+  startPassive,
   // Start a scan unless one is running, or a recent one can be reused.
   scan({ force = false } = {}) {
    if (running) return running;

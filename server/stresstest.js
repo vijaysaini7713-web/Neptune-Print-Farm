@@ -20,7 +20,8 @@ const worst = list => list.includes('fail') ? 'fail' : list.includes('warn') ? '
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const round = (n, d = 1) => typeof n === 'number' ? Number(n.toFixed(d)) : null;
 
-export function createStressTests({ file, getPrinter, getCurrent, onFinished }) {
+// getDriver(p) may return {gcode(script), query()} for printers that are not Moonraker (Bambu Lab)
+export function createStressTests({ file, getPrinter, getCurrent, onFinished, getDriver }) {
  let history = [];
  try { history = JSON.parse(fs.readFileSync(file, 'utf8')); if (!Array.isArray(history)) history = []; } catch {}
  const saveHistory = () => { try { fs.writeFileSync(file, JSON.stringify(history.slice(0, MAX_HISTORY)), { mode: 0o600 }); } catch {} };
@@ -28,12 +29,16 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished }) 
 
  const base = p => `http://${p.host}:${p.port}`;
  async function gcode(p, script, timeoutMs = 60000) {
+  const d = getDriver?.(p);
+  if (d) return d.gcode(script);
   const r = await fetch(base(p) + '/printer/gcode/script', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ script }), signal: AbortSignal.timeout(Math.round(timeoutMs)) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok || data.error) throw Error(data?.error?.message || `Printer rejected "${script.split('\n')[0]}" (HTTP ${r.status})`);
   return data.result;
  }
  async function query(p, objects, timeoutMs = 5000) {
+  const d = getDriver?.(p);
+  if (d) return d.query(objects);
   const r = await fetch(base(p) + '/printer/objects/query?' + objects, { signal: AbortSignal.timeout(timeoutMs) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok || data.error) throw Error(data?.error?.message || 'Status query failed (HTTP ' + r.status + ')');
@@ -264,7 +269,7 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished }) 
    const st = await query(p, 'print_stats=state&webhooks=state,state_message');
    if (st.webhooks?.state && st.webhooks.state !== 'ready') throw Error('Klipper is not ready: ' + String(st.webhooks.state_message || st.webhooks.state).split('\n')[0]);
    if (['printing', 'paused'].includes(st.print_stats?.state)) throw Error('The printer is ' + st.print_stats.state + '. Finish or cancel the job first.');
-   setStep(job, 'preflight', { status: 'pass', detail: 'Printer connected, Klipper ready and idle' });
+   setStep(job, 'preflight', { status: 'pass', detail: getDriver?.(p) ? 'Printer connected and idle' : 'Printer connected, Klipper ready and idle' });
 
    if (o.axes) await testAxes(job, p);
    checkCancel(job);
@@ -313,6 +318,11 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished }) 
     nozzleTarget: Math.round(Math.min(260, Math.max(150, Number(opts.nozzleTarget) || 200))),
     bedTarget: Math.round(Math.min(100, Math.max(40, Number(opts.bedTarget) || 60)))
    };
+   // Bambu Lab printers don't report positions or the bed mesh over LAN: heaters only
+   if (getDriver?.(p)) {
+    if (!options.temps) throw Error('Bambu Lab printers only support the heater test over LAN');
+    options.axes = false; options.mesh = 'off';
+   }
    if (!options.axes && !options.temps && options.mesh === 'off') throw Error('Choose at least one test');
    const steps = [
     { key: 'preflight', label: 'Printer ready', group: 'setup' },
