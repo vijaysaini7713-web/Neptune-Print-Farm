@@ -70,6 +70,20 @@ For remote access use **Tailscale** or another secure private network between yo
 - **Bambu Lab printers** (X1, P1, A1, H2 series) over the local network (MQTT/TLS on port 8883). The scan finds them from their own network announcements; add one with its 8-character Access Code (printer: Settings → WLAN/Network) and serial number. Turn on LAN Only mode, and on newer firmware also Developer Mode. You get live status, progress, layers, temperatures, AMS filament, health (HMS) codes in the maintenance log, alerts, production history, pause/resume/stop and the heater stress test. Starting files, the camera and the bed-level heatmap are Klipper-only for now.
 - **Sign-up on the LAN**: on the farm network the login page offers *Create an account*. New accounts get a farm ID and a *member* role that can add and control only their own printers. Sign-up is refused through the Cloudflare tunnel.
 
+- **Users page (super admin)**: the farm owner account (the one using `ADMIN_PASSWORD`) is the super admin and gets a *Users* page. It lists every account with its farm ID, how it was created, whether its email is verified, when it joined and last signed in, and how many printers it owns. From there you can block or unblock an account (a blocked account is signed out at once and can't sign in), resend a verification link, or mark an email verified by hand.
+- **Email verification and password reset**: new sign-ups get an email with a link. They can sign in only after opening it (the link works for 24 hours). *Forgot password?* on the sign-in page emails a reset link that works once, for 60 minutes; using it signs out every device on that account. Accounts that existed before this, and accounts the admin creates, count as verified.
+
+### Email
+
+Verification and reset emails need an SMTP account. Add these to `.env` and restart the server:
+
+- `SMTP_USER`, `SMTP_PASS`: the mailbox login. For Gmail, turn on 2-Step Verification, then create an *App password* (Google Account → Security → App passwords) and use it as `SMTP_PASS`. `SMTP_HOST` can stay empty for Gmail.
+- `SMTP_HOST`, `SMTP_PORT` (465 for TLS, 587 for STARTTLS): for any other provider.
+- `MAIL_FROM` (optional): the sender, for example `Neptune Print Farm <you@gmail.com>`.
+- `APP_URL` (optional): the address used in emailed links. It defaults to the public tunnel URL.
+
+Then open *Users* and use *Send test email*. Without email set up, sign-ups wait until the super admin verifies them by hand, and *Forgot password* says to ask the admin.
+
 To test without touching the live farm, run a second server with `PORT`, `FARM_DATA_DIR` and `FARM_CONFIG_DIR` set, and point the dev UI at it with `FARM_API=http://127.0.0.1:<port> npx vite`.
 
 ## Limitations

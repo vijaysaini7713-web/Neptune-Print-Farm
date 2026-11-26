@@ -268,3 +268,57 @@
 .settingRow .settingBambu{grid-column:2/-1;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
 .settingRow .settingBambu label{flex:1 1 180px}
 .settingRow .settingBambu .discBrand{margin:0 0 8px}
+
+/* Sign-in: verification and password reset */
+.loginNotice{display:flex;gap:8px;align-items:flex-start;margin:4px 0 6px;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.45;color:var(--farm-ink);background:color-mix(in srgb,var(--farm-accent) 10%,var(--farm-panel));border:1px solid color-mix(in srgb,var(--farm-accent) 35%,transparent)}
+.loginNotice svg{flex:none;margin-top:2px;color:var(--farm-accent)}
+.loginForgot{margin:6px 0 0;text-align:right}
+.linkButton{background:none;border:0;padding:0;color:var(--farm-accent);font-size:12.5px;font-weight:700;cursor:pointer}
+.linkButton:focus-visible{outline:2px solid var(--farm-accent);outline-offset:2px;border-radius:4px}
+.loginResend{width:100%;justify-content:center;margin-top:10px}
+
+/* Users (super admin) */
+.acctStats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.acctStat.is-verified svg{color:var(--ft-good)}.acctStat.is-pending svg{color:var(--ft-warn)}.acctStat.is-blocked svg{color:var(--ft-bad)}
+.acctTools{display:flex;gap:8px}
+.acctTools .ftSearch{flex:1;max-width:420px}
+.acctMailWarn{display:flex;gap:9px;align-items:flex-start;line-height:1.45}
+.acctMailWarn svg{flex:none;margin-top:2px}
+.acctList{display:grid;gap:6px}
+.acctRow{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,1.1fr) minmax(0,1.6fr) auto;gap:12px;align-items:center;padding:12px 14px;border:1px solid var(--farm-line);border-radius:12px;background:var(--farm-panel)}
+.acctRow.is-blocked{border-left:3px solid var(--ft-bad)}
+.acctWho{display:flex;gap:10px;align-items:flex-start;min-width:0}
+.acctWho>div{display:flex;flex-direction:column;gap:3px;min-width:0}
+.acctWho strong{font-size:14px;color:var(--farm-ink)}
+.acctWho strong small{color:var(--farm-muted);font-weight:500}
+.acctEmail{font-size:12.5px;color:var(--farm-muted);overflow-wrap:anywhere}
+.acctTags{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.acctAvatar{flex:none;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:14px;color:var(--farm-accent);background:color-mix(in srgb,var(--farm-accent) 13%,transparent)}
+.acctState{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0}
+.acctState small{font-size:11.5px;color:var(--farm-muted);overflow-wrap:anywhere}
+.acctFacts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0}
+.acctFacts dt{font-size:11px;color:var(--farm-muted);display:flex;align-items:center;gap:3px}
+.acctFacts dd{margin:2px 0 0;font-size:13px;color:var(--farm-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.acctActions{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.acctLocked{font-size:12px;color:var(--farm-muted)}
+.acctMail{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px dashed var(--farm-line);border-radius:12px;font-size:13px;color:var(--farm-muted)}
+.acctMail>div:first-child{display:flex;gap:8px;align-items:flex-start;min-width:0}
+.acctMail>div:first-child svg{flex:none;margin-top:2px}
+.acctMail strong{color:var(--farm-ink);overflow-wrap:anywhere}
+.acctMailErr{color:var(--ft-bad)}
+.acctMailTest{display:flex;gap:6px;flex-wrap:wrap}
+.acctMailTest input{padding:6px 9px;border:1px solid var(--farm-line);border-radius:9px;background:var(--farm-panel);color:var(--farm-ink);font-size:13px;min-width:0;width:220px}
+@media (max-width:1100px){
+ .acctRow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"who state" "facts facts" "actions actions"}
+ .acctWho{grid-area:who}.acctState{grid-area:state;align-items:flex-end;text-align:right}.acctFacts{grid-area:facts}.acctActions{grid-area:actions;justify-content:flex-start}
+}
+@media (max-width:620px){
+ .acctStats{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .acctRow{grid-template-columns:minmax(0,1fr);grid-template-areas:"who" "state" "facts" "actions"}
+ .acctState{align-items:flex-start;text-align:left}
+ .acctMailTest,.acctMailTest input{width:100%}
+ .acctMailTest input{flex:1}
+}
+/* Seven tabs (super admin) on the phone bar */
+.layout .mobileNav.is-crowded{gap:1px;padding-left:2px;padding-right:2px}
+.layout .mobileNav.is-crowded button{font-size:10px;letter-spacing:-.02em;white-space:nowrap}

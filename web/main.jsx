@@ -7,6 +7,7 @@ import './monitor.css';
 import './theme.css';
 import './features.css';
 import {api} from './api.js';
+import {AccountsPage,readAuthLink} from './accounts.jsx';
 import {MaintenancePage,StressTestModal,AddPrintersPage,AmsChips,reportClientError} from './features.jsx';
 
 function BrandMark(){
@@ -141,35 +142,72 @@ const formatCompletedTime=iso=>{
 };
 
 function Login({done,theme,toggleTheme}){
- const [mode,setMode]=useState('signin');
+ const [link]=useState(readAuthLink);
+ // signin | signup | forgot | reset | sent (after sign-up or forgot)
+ const [mode,setMode]=useState(link.mode||'signin');
  const [name,setName]=useState('');
  const [email,setEmail]=useState('');
  const [password,setPassword]=useState('');
- const [error,setError]=useState('');
+ const [password2,setPassword2]=useState('');
+ const [error,setError]=useState(link.error||'');
+ const [notice,setNotice]=useState(link.notice||'');
+ const [unverified,setUnverified]=useState('');
  const [loading,setLoading]=useState(false);
  const [sys,setSys]=useState(null);
 
  useEffect(()=>{api('/system-info').then(setSys).catch(()=>{})},[]);
+ useEffect(()=>{
+  if(mode!=='reset')return;
+  api('/auth/reset/check',{method:'POST',body:JSON.stringify({token:link.token})}).then(r=>setEmail(r.email)).catch(e=>{setError(e.message);setMode('forgot')});
+ },[]);
  const host=window.location.hostname;
  const isLocal=Boolean(sys?.isLocalClient||['localhost','127.0.0.1'].includes(host)||['172.16.','192.168.','10.'].some(prefix=>host.startsWith(prefix)));
  const alternativeUrl=isLocal?(sys?.remoteUrl||'https://neptunemonitor.com'):sys?.localUrl;
+ const go=m=>{setMode(m);setError('');setNotice('');setUnverified('');setPassword('');setPassword2('')};
 
  async function submit(event){
   event.preventDefault();
   if(loading)return;
-  setLoading(true);
-  setError('');
+  setLoading(true);setError('');setNotice('');setUnverified('');
   try{
-   const response=mode==='signup'
-    ?await api('/signup',{method:'POST',body:JSON.stringify({name:name.trim(),email:email.trim(),password})})
-    :await api('/login',{method:'POST',body:JSON.stringify({email:email.trim(),password})});
-   done(response.user,mode==='signup');
-  }catch(error){
-   setError(error.message);
+   if(mode==='signup'){
+    const r=await api('/signup',{method:'POST',body:JSON.stringify({name:name.trim(),email:email.trim(),password})});
+    setPassword('');setMode('sent');setNotice(r.message);
+    if(!r.emailSent)setError(r.message);
+   }else if(mode==='forgot'){
+    const r=await api('/auth/forgot',{method:'POST',body:JSON.stringify({email:email.trim()})});
+    setMode('sent');setNotice(r.message);
+   }else if(mode==='reset'){
+    if(password!==password2)throw Error('The two passwords are different');
+    const r=await api('/auth/reset',{method:'POST',body:JSON.stringify({token:link.token,password})});
+    go('signin');setNotice(r.message);
+   }else{
+    const r=await api('/login',{method:'POST',body:JSON.stringify({email:email.trim(),password})});
+    done(r.user,false);
+   }
+  }catch(err){
+   setError(err.message);
+   if(err.code==='unverified')setUnverified(err.data?.email||email.trim());
   }finally{
    setLoading(false);
   }
  }
+ async function resend(){
+  setLoading(true);setError('');
+  try{const r=await api('/auth/resend-verification',{method:'POST',body:JSON.stringify({email:unverified||email.trim()})});setUnverified('');setNotice(r.message)}
+  catch(err){setError(err.message)}
+  finally{setLoading(false)}
+ }
+
+ const heading={signin:'Sign in',signup:'Create your account',forgot:'Forgot your password?',reset:'Choose a new password',sent:'Check your email'}[mode];
+ const lead={
+  signin:'Monitor your printers and production.',
+  signup:'We email you a link to confirm your address. After that you get a farm ID and can add the printers on your network.',
+  forgot:'Enter your account email. We send you a link to choose a new password.',
+  reset:email?`For ${email}. Every device signed in to this account is signed out.`:'Checking your link…',
+  sent:''
+ }[mode];
+ const button={signin:['Sign in','Signing in…'],signup:['Create account','Creating account…'],forgot:['Send reset link','Sending…'],reset:['Save new password','Saving…']}[mode];
 
  return <main className="loginShell launchLogin">
   <form onSubmit={submit} className="login card">
@@ -177,18 +215,29 @@ function Login({done,theme,toggleTheme}){
     <span><span className="logoIconBox" style={{width:32,height:32}}><BrandMark/></span> Neptune Farm</span>
     <button className="iconButton" type="button" onClick={toggleTheme} aria-label={theme==='dark'?'Use light mode':'Use dark mode'}>{theme==='dark'?<Sun size={17}/>:<Moon size={17}/>}</button>
    </div>
-   <h1>{mode==='signup'?'Create your account':'Sign in'}</h1>
-   <p>{mode==='signup'?'You get a farm ID, then the farm finds the printers on your network.':'Monitor your printers and production.'}</p>
+   <h1>{heading}</h1>
+   {lead&&<p>{lead}</p>}
+   {notice&&!error&&<div className="loginNotice" role="status"><Mail size={15}/><span>{notice}</span></div>}
    {mode==='signup'&&<><label htmlFor="farm-signup-name">Your name</label>
    <input id="farm-signup-name" autoComplete="name" value={name} onChange={e=>setName(e.target.value)}/></>}
-   <label htmlFor="farm-login-email">Email address</label>
-   <input id="farm-login-email" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required/>
-   <label htmlFor="farm-login-password">Password</label>
-   <input id="farm-login-password" type="password" autoComplete={mode==='signup'?'new-password':'current-password'} minLength={mode==='signup'?8:undefined} value={password} onChange={e=>setPassword(e.target.value)} required/>
-   {mode==='signup'&&<p className="signupNote">At least 8 characters.</p>}
+   {['signin','signup','forgot'].includes(mode)&&<>
+    <label htmlFor="farm-login-email">Email address</label>
+    <input id="farm-login-email" type="email" autoComplete="username" value={email} onChange={e=>setEmail(e.target.value)} required/>
+   </>}
+   {['signin','signup','reset'].includes(mode)&&<>
+    <label htmlFor="farm-login-password">{mode==='reset'?'New password':'Password'}</label>
+    <input id="farm-login-password" type="password" autoComplete={mode==='signin'?'current-password':'new-password'} minLength={mode==='signin'?undefined:8} value={password} onChange={e=>setPassword(e.target.value)} required/>
+    {mode==='signin'&&<p className="loginForgot"><button type="button" className="linkButton" onClick={()=>go('forgot')}>Forgot password?</button></p>}
+   </>}
+   {mode==='reset'&&<><label htmlFor="farm-login-password2">Type it again</label>
+    <input id="farm-login-password2" type="password" autoComplete="new-password" minLength={8} value={password2} onChange={e=>setPassword2(e.target.value)} required/></>}
+   {(mode==='signup'||mode==='reset')&&<p className="signupNote">At least 8 characters.</p>}
    {error && <div className="error" role="alert">{error}</div>}
-   <button className="primary full" disabled={loading}>{loading?(mode==='signup'?'Creating account…':'Signing in…'):(mode==='signup'?'Create account':'Sign in')}</button>
-   {sys?.canSignup&&<p className="signupSwitch">{mode==='signup'?'Already have an account?':'New to this farm?'}<button type="button" onClick={()=>{setMode(m=>m==='signup'?'signin':'signup');setError('')}}>{mode==='signup'?'Sign in':'Create an account'}</button></p>}
+   {unverified&&<button type="button" className="ftBtn full loginResend" onClick={resend} disabled={loading}><Send size={14}/> Send a new verification link</button>}
+   {button&&<button className="primary full" disabled={loading||(mode==='reset'&&!email)}>{loading?button[1]:button[0]}</button>}
+   {mode==='sent'&&<button type="button" className="primary full" onClick={()=>go('signin')}>Back to sign in</button>}
+   {(mode==='forgot'||mode==='reset')&&<p className="signupSwitch">Remembered it?<button type="button" onClick={()=>go('signin')}>Sign in</button></p>}
+   {sys?.canSignup&&['signin','signup'].includes(mode)&&<p className="signupSwitch">{mode==='signup'?'Already have an account?':'New to this farm?'}<button type="button" onClick={()=>go(mode==='signup'?'signin':'signup')}>{mode==='signup'?'Sign in':'Create an account'}</button></p>}
    <div className="loginAccess">
     <span>{isLocal?<Wifi size={14}/>:<Globe size={14}/>} {isLocal?'Local LAN':'Remote access'}</span>
     {alternativeUrl && <a href={alternativeUrl}>{isLocal?'Switch to Remote':'Switch to LAN'}</a>}
@@ -3909,7 +3958,7 @@ function App(){
    setPrinters(p);setEvents(e);setCompleted(c);setSystemInfo(s);setError('');setRefreshed(new Date());
    setControlPrinter(curr=>curr?p.find(x=>x.id===curr.id)||null:null);
   }catch(e){
-   if(e.message==='Login required')setAuthed(false);else setError(e.message);
+   if(e.status===401)setAuthed(false);else setError(e.message);
   }
  }
 
@@ -3963,9 +4012,11 @@ function App(){
  }, [authed, currentUser?.id]);
 
  const isAdmin = currentUser?.role === 'admin';
+ const isSuperAdmin = isAdmin && Boolean(currentUser?.superAdmin);
  const canManage = isAdmin || currentUser?.role === 'member';
 
  useEffect(()=>{
+  if (authed && currentUser && !isSuperAdmin && page === 'accounts') setPage('overview');
   if (authed && !isAdmin && page === 'settings') {
    setPage('overview');
   }
@@ -4046,6 +4097,11 @@ function App(){
      <Settings2 size={17}/> <span>Printer settings</span>
     </button>
    )}
+   {isSuperAdmin && (
+    <button className={'nav '+(page==='accounts'?'active':'')} onClick={()=>setPage('accounts')}>
+     <ShieldCheck size={17}/> <span>Users</span>
+    </button>
+   )}
    <div className="asideFoot">
     <button className="fleetHostShortcut" onClick={()=>setShowHostStatusModal(true)}>
      <Server size={17}/><span><strong>Farm host</strong><small>{error?'Update delayed':systemInfo?'Connected':'Connecting…'}</small></span>
@@ -4106,7 +4162,7 @@ function App(){
         <strong>{currentUser?.name || currentUser?.email || 'User'}</strong>
         {currentUser?.name && currentUser?.email && <small>{currentUser.email}</small>}
         {currentUser?.farmId && <span className="farmIdTag"><IdCard size={12}/> Farm ID {currentUser.farmId}</span>}
-        <span className={'roleBadge '+(isAdmin?'admin':currentUser?.role==='member'?'member':'guest')}>{isAdmin?'Admin':currentUser?.role==='member'?'Member':'Guest'}</span>
+        <span className={'roleBadge '+(isAdmin?'admin':currentUser?.role==='member'?'member':'guest')}>{isSuperAdmin?'Super admin':isAdmin?'Admin':currentUser?.role==='member'?'Member':'Guest'}</span>
        </div>
        <div className="farmMenuDivider"/>
        {isAdmin && <button onClick={()=>setShowUsersModal(true)}><Users size={15}/> Manage users & guests</button>}
@@ -4116,8 +4172,8 @@ function App(){
     </nav>
    </header>
 
-   <div className="mobileNav">
-    {[['overview','Printers',LayoutGrid],['completed','Production',PackageCheck],['alerts','Alerts',Bell],['maintenance','Upkeep',Wrench],...(canManage?[['discover','Add',Radar]]:[]),...(isAdmin?[['settings','Settings',Settings2]]:[])].map(([key,title,Icon])=>(
+   <div className={"mobileNav"+(isSuperAdmin?" is-crowded":"")}>
+    {[['overview','Printers',LayoutGrid],['completed','Production',PackageCheck],['alerts','Alerts',Bell],['maintenance','Upkeep',Wrench],...(canManage?[['discover','Add',Radar]]:[]),...(isAdmin?[['settings','Settings',Settings2]]:[]),...(isSuperAdmin?[['accounts','Users',ShieldCheck]]:[])].map(([key,title,Icon])=>(
      <button key={key} className={page===key?'active':''} aria-current={page===key?'page':undefined} onClick={()=>setPage(key)}><Icon size={17}/>{title}</button>
     ))}
    </div>
@@ -4216,6 +4272,8 @@ function App(){
     <MaintenancePage printers={printers} canEdit={canManage}/>
    ):(page==='discover' && canManage)?(
     <AddPrintersPage isLocal={isLocal} isAdmin={isAdmin} user={currentUser} printerCount={printers.length} onAdded={refresh}/>
+   ):(page==='accounts' && isSuperAdmin)?(
+    <AccountsPage currentUser={currentUser}/>
    ):(page==='settings' && isAdmin)?(
     <SettingsPage list={config} reload={async()=>{await loadConfig();await refresh()}} systemInfo={systemInfo}/>
    ):(

@@ -13,6 +13,7 @@ import rateLimit from 'express-rate-limit';
 import { createMaintenance, SEVERITIES, CATEGORIES, CHECK_INTERVAL_MS } from './maintenance.js';
 import { createStressTests } from './stresstest.js';
 import { createDiscovery, probeMoonraker, localSubnets } from './discovery.js';
+import { createMailer, verifyEmail, resetEmail, testEmail } from './mailer.js';
 import { createBambuManager, normalizeBambu, bambuModelName, describePrintError, hmsLink, BAMBU_PORT } from './bambu.js';
 
 process.on('uncaughtException', (err) => {
@@ -1144,6 +1145,10 @@ app.post('/api/login',limitLogin,async(req,res)=>{
  if (!isMatch) {
   return res.status(401).json({ error: 'Invalid email or password' });
  }
+ if (matchedUser.blocked) return res.status(403).json({ error: 'This account has been blocked by the farm admin. Contact them to get access again.', code: 'blocked' });
+ if (matchedUser.emailVerified === false) return res.status(403).json({ error: 'Verify your email first. Open the link we sent to ' + matchedUser.email + '.', code: 'unverified', email: matchedUser.email });
+ matchedUser.lastLoginAt = new Date().toISOString();
+ save(usersFile, users);
 
  const tokenPayload = {
   userId: matchedUser.id,
@@ -1151,7 +1156,8 @@ app.post('/api/login',limitLogin,async(req,res)=>{
   name: matchedUser.name || (matchedUser.role === 'admin' ? 'Farm Admin' : 'Guest User'),
   role: matchedUser.role || 'guest',
   assignedPrinters: matchedUser.assignedPrinters || (matchedUser.role === 'member' ? [] : ['*']),
-  farmId: matchedUser.farmId || null
+  farmId: matchedUser.farmId || null,
+  superAdmin: isSuperAdmin(matchedUser)
  };
 
  const token = jwt.sign(tokenPayload, secret, { expiresIn: '12h' });
@@ -1165,11 +1171,31 @@ function auth(req,res,next){
   const sessionCookie = req.cookies.farm_session;
   if (!sessionCookie) return res.status(401).json({ error: 'Login required' });
   const decoded = jwt.verify(sessionCookie, secret);
+  const problem = sessionProblem(decoded);
+  if (problem) { res.clearCookie('farm_session'); return res.status(401).json({ error: problem }); }
   req.user = decoded;
   next();
  }catch{
   res.status(401).json({ error: 'Login required' });
  }
+}
+// A session ends when its account is deleted or blocked, or its password was changed after sign-in
+function sessionProblem(decoded){
+ if (!decoded?.userId) return null;
+ const u = users.find(x => x.id === decoded.userId);
+ if (!u) return 'This account no longer exists';
+ if (u.blocked) return 'This account has been blocked by the farm admin';
+ if (u.passwordChangedAt && decoded.iat && decoded.iat * 1000 < Date.parse(u.passwordChangedAt) - 1000) return 'Your password was changed. Sign in again.';
+ return null;
+}
+// The farm owner account (ADMIN_PASSWORD) is always the super admin; others only if marked
+const isSuperAdmin = u => Boolean(u && u.role === 'admin' && (u.id === 'user_admin' || u.superAdmin));
+function requireSuperAdmin(req,res,next){
+ auth(req,res,()=>{
+  const u = users.find(x => x.id === req.user?.userId);
+  if (!isSuperAdmin(u)) return res.status(403).json({ error: 'Only the super admin can manage accounts' });
+  req.account = u; next();
+ });
 }
 
 function requireAdmin(req,res,next){
@@ -1260,6 +1286,7 @@ app.get('/api/system-info',(req,res)=>{
  try{
   if(req.cookies.farm_session){
    const decoded=jwt.verify(req.cookies.farm_session,secret);
+   if(sessionProblem(decoded))throw Error('ended');
    authed=true;
    user={
     id: decoded.userId || 'admin',
@@ -1520,7 +1547,8 @@ app.get('/api/me',auth,(req,res)=>{
    name: req.user?.name || 'Farm Admin',
    role: req.user?.role || 'admin',
    assignedPrinters: req.user?.assignedPrinters || ['*'],
-   farmId: req.user?.farmId || null
+   farmId: req.user?.farmId || null,
+   superAdmin: isSuperAdmin(users.find(u => u.id === req.user?.userId))
   }
  });
 });
@@ -1780,7 +1808,9 @@ app.post('/api/users', requireAdmin, async (req, res) => {
   passwordHash: pwdHash,
   role: userRole,
   assignedPrinters: Array.isArray(assignedPrinters) && assignedPrinters.length ? assignedPrinters : ['*'],
-  createdAt: new Date().toISOString()
+  createdAt: new Date().toISOString(),
+  emailVerified: true,
+  createdBy: req.user?.email || 'admin'
  };
  users.push(newUser);
  save(usersFile, users);
@@ -2116,12 +2146,132 @@ app.post('/api/signup',limitLogin,async(req,res)=>{
  if(typeof password!=='string'||password.length<8)return res.status(400).json({error:'Password must be at least 8 characters'});
  if(users.some(u=>u.email.toLowerCase()===cleanEmail))return res.status(400).json({error:'An account with this email already exists. Sign in instead.'});
  const user={id:'user_'+crypto.randomUUID().slice(0,8),farmId:newFarmId(),email:cleanEmail,name:(typeof name==='string'&&name.trim().slice(0,60))||cleanEmail.split('@')[0],
-  passwordHash:await bcrypt.hash(password,11),role:'member',assignedPrinters:[],createdAt:new Date().toISOString()};
+  passwordHash:await bcrypt.hash(password,11),role:'member',assignedPrinters:[],createdAt:new Date().toISOString(),
+  emailVerified:false,signupIp:clientIp(req)};
  users.push(user);save(usersFile,users);
- record('system','user',`New account created on the LAN: ${user.email} (${user.farmId})`);
- const tokenPayload={userId:user.id,email:user.email,name:user.name,role:user.role,assignedPrinters:[],farmId:user.farmId};
- res.cookie('farm_session',jwt.sign(tokenPayload,secret,{expiresIn:'12h'}),{httpOnly:true,sameSite:'strict',secure:process.env.COOKIE_SECURE==='true',maxAge:43200000});
- res.json({ok:true,user:tokenPayload});
+ record('system','user',`New sign-up on the LAN, waiting for email verification: ${user.email} (${user.farmId})`);
+ let emailSent=false,emailError=null;
+ try{await sendVerification(user);emailSent=true}catch(e){emailError=e.message}
+ res.json({ok:true,needsVerification:true,email:user.email,emailSent,
+  message:emailSent?`We sent a verification link to ${user.email}. Open it, then sign in.`:'Your account was created, but the verification email could not be sent. Ask the farm admin to verify your account.'});
+});
+
+// ---- Email verification and password reset -------------------------------------
+// Links carry a random token; only its SHA-256 is stored, and each one expires.
+const mailer=createMailer({log:m=>console.warn(m)});
+const VERIFY_HOURS=24,RESET_MINUTES=60,MAIL_COOLDOWN_MS=60000;
+const sha256=t=>crypto.createHash('sha256').update(String(t)).digest('hex');
+const clientIp=req=>String(req.headers['cf-connecting-ip']||req.ip||'').replace(/^::ffff:/,'').slice(0,60);
+const appBaseUrl=()=>String(process.env.APP_URL||hostSettings.publicTunnelUrl||'https://neptunemonitor.com').replace(/\/+$/,'');
+const findByEmail=e=>{const c=typeof e==='string'?e.trim().toLowerCase():'';return c?users.find(u=>u.email.toLowerCase()===c):null};
+const findByToken=(field,token)=>{if(typeof token!=='string'||token.length<20||token.length>200)return null;const h=sha256(token);return users.find(u=>u[field]&&u[field].hash===h)};
+// The new token replaces the old one only once the email has actually gone out
+async function mailToken(user,field,ms,makeMail){
+ const t=crypto.randomBytes(32).toString('base64url');
+ await mailer.send({to:user.email,...makeMail(t)});
+ user[field]={hash:sha256(t),expires:new Date(Date.now()+ms).toISOString(),sentAt:new Date().toISOString()};
+ save(usersFile,users);
+}
+const sendVerification=user=>mailToken(user,'verifyToken',VERIFY_HOURS*3600000,t=>verifyEmail({name:user.name,link:`${appBaseUrl()}/api/auth/verify?token=${t}`,hours:VERIFY_HOURS}));
+const sendReset=user=>mailToken(user,'resetToken',RESET_MINUTES*60000,t=>resetEmail({name:user.name,link:`${appBaseUrl()}/?reset=${t}`,minutes:RESET_MINUTES}));
+const coolingDown=(user,field)=>user[field]?.sentAt&&Date.now()-Date.parse(user[field].sentAt)<MAIL_COOLDOWN_MS;
+const limitMail=rateLimit({windowMs:3600000,limit:10,standardHeaders:'draft-7',legacyHeaders:false,validate:{xForwardedForHeader:false},message:{error:'Too many email requests. Try again in an hour.'}});
+
+app.get('/api/auth/verify',(req,res)=>{
+ const u=findByToken('verifyToken',req.query.token);
+ if(!u)return res.redirect(302,'/?verified=invalid');
+ if(Date.parse(u.verifyToken.expires)<Date.now())return res.redirect(302,'/?verified=expired');
+ u.emailVerified=true;u.verifiedAt=new Date().toISOString();delete u.verifyToken;save(usersFile,users);
+ record('system','user',`Email verified: ${u.email} (${u.farmId||u.id})`);
+ res.redirect(302,'/?verified=1');
+});
+
+// Same answer whether or not the address has an account, so nobody can probe for accounts
+app.post('/api/auth/resend-verification',limitMail,async(req,res)=>{
+ const u=findByEmail(req.body?.email);
+ const ok={ok:true,message:'If that account is waiting for verification, a new link is on its way. Check your inbox and spam folder.'};
+ if(!u||u.emailVerified!==false||u.blocked||coolingDown(u,'verifyToken'))return res.json(ok);
+ if(!mailer.configured)return res.status(503).json({error:'Email is not set up on this farm yet. Ask the farm admin to verify your account.'});
+ try{await sendVerification(u)}catch{}
+ res.json(ok);
+});
+app.post('/api/auth/forgot',limitMail,async(req,res)=>{
+ const ok={ok:true,message:'If an account uses that email, we sent a link to reset the password. It works for 60 minutes. Check your spam folder too.'};
+ if(!mailer.configured)return res.status(503).json({error:'Email is not set up on this farm yet. Ask the farm admin to reset your password.'});
+ const u=findByEmail(req.body?.email);
+ if(!u||u.blocked||coolingDown(u,'resetToken'))return res.json(ok);
+ try{await sendReset(u)}catch{}
+ res.json(ok);
+});
+app.post('/api/auth/reset/check',limitLogin,(req,res)=>{
+ const u=findByToken('resetToken',req.body?.token);
+ if(!u||Date.parse(u.resetToken.expires)<Date.now())return res.status(400).json({error:'This reset link has expired or was already used. Ask for a new one.'});
+ res.json({ok:true,email:u.email});
+});
+app.post('/api/auth/reset',limitLogin,async(req,res)=>{
+ const {token,password}=req.body||{};
+ const u=findByToken('resetToken',token);
+ if(!u||Date.parse(u.resetToken.expires)<Date.now())return res.status(400).json({error:'This reset link has expired or was already used. Ask for a new one.'});
+ if(u.blocked)return res.status(403).json({error:'This account has been blocked by the farm admin.'});
+ if(typeof password!=='string'||password.length<8)return res.status(400).json({error:'Password must be at least 8 characters'});
+ u.passwordHash=await bcrypt.hash(password,11);
+ u.passwordChangedAt=new Date().toISOString();
+ // Opening the emailed link proves the address belongs to them
+ if(u.emailVerified===false){u.emailVerified=true;u.verifiedAt=u.passwordChangedAt}
+ delete u.resetToken;
+ if(u.id==='user_admin'){currentPasswordHash=u.passwordHash;hostSettings.passwordHash=currentPasswordHash;save(hostSettingsFile,hostSettings)}
+ save(usersFile,users);
+ record('system','user',`Password reset by email: ${u.email}`);
+ res.clearCookie('farm_session');
+ res.json({ok:true,message:'Password changed. Sign in with your new password.'});
+});
+
+// ---- Super admin: accounts dashboard ------------------------------------------
+const accountView=u=>({id:u.id,name:u.name,email:u.email,farmId:u.farmId||null,role:u.role,superAdmin:isSuperAdmin(u),
+ emailVerified:u.emailVerified!==false,verifiedAt:u.verifiedAt||null,source:u.signupIp!==undefined||u.farmId?'signup':'admin',
+ blocked:Boolean(u.blocked),blockedAt:u.blockedAt||null,blockedReason:u.blockedReason||'',
+ createdAt:u.createdAt||null,lastLoginAt:u.lastLoginAt||null,
+ verifySentAt:u.verifyToken?.sentAt||null,
+ printers:printers.filter(p=>p.ownerEmail&&p.ownerEmail.toLowerCase()===u.email.toLowerCase()).length});
+app.get('/api/admin/accounts',requireSuperAdmin,(_req,res)=>{
+ res.json({accounts:users.map(accountView),mail:mailer.status(),appUrl:appBaseUrl()});
+});
+function editableAccount(req,res){
+ const u=users.find(x=>x.id===req.params.id);
+ if(!u){res.status(404).json({error:'Account not found'});return null}
+ if(isSuperAdmin(u)){res.status(400).json({error:'The super admin account cannot be blocked or changed here'});return null}
+ return u;
+}
+app.post('/api/admin/accounts/:id/block',requireSuperAdmin,(req,res)=>{
+ const u=editableAccount(req,res);if(!u)return;
+ u.blocked=true;u.blockedAt=new Date().toISOString();u.blockedBy=req.account.email;
+ u.blockedReason=typeof req.body?.reason==='string'?req.body.reason.trim().slice(0,200):'';
+ save(usersFile,users);
+ record('system','user',`Account blocked: ${u.email}${u.blockedReason?' ('+u.blockedReason+')':''}`);
+ res.json({ok:true,account:accountView(u)});
+});
+app.post('/api/admin/accounts/:id/unblock',requireSuperAdmin,(req,res)=>{
+ const u=editableAccount(req,res);if(!u)return;
+ u.blocked=false;delete u.blockedAt;delete u.blockedBy;delete u.blockedReason;
+ save(usersFile,users);
+ record('system','user',`Account unblocked: ${u.email}`);
+ res.json({ok:true,account:accountView(u)});
+});
+app.post('/api/admin/accounts/:id/verify',requireSuperAdmin,(req,res)=>{
+ const u=editableAccount(req,res);if(!u)return;
+ u.emailVerified=true;u.verifiedAt=new Date().toISOString();u.verifiedBy=req.account.email;delete u.verifyToken;
+ save(usersFile,users);
+ record('system','user',`Email marked verified by the super admin: ${u.email}`);
+ res.json({ok:true,account:accountView(u)});
+});
+app.post('/api/admin/accounts/:id/resend',requireSuperAdmin,async(req,res)=>{
+ const u=editableAccount(req,res);if(!u)return;
+ if(u.emailVerified!==false)return res.status(400).json({error:'This email is already verified'});
+ try{await sendVerification(u);res.json({ok:true,account:accountView(u)})}catch(e){res.status(502).json({error:e.message})}
+});
+app.post('/api/admin/mail-test',requireSuperAdmin,async(req,res)=>{
+ const to=typeof req.body?.to==='string'&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(req.body.to.trim())?req.body.to.trim():req.account.email;
+ try{await mailer.send({to,...testEmail({link:appBaseUrl()})});res.json({ok:true,message:'Test email sent to '+to})}catch(e){res.status(502).json({error:e.message})}
 });
 
 // ---- Add / remove a single printer (admins and members) ------------------------
