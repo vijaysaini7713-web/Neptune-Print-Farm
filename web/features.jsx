@@ -172,13 +172,19 @@ export function MaintenancePage({printers,canEdit,onOpenStressTest}){
 // ---- Stress test ---------------------------------------------------------------
 export function StressTestModal({p,onClose,canControl,preset}){
  const isBambu=p.type==='bambu';
- const bedOnly=preset==='bed'&&!isBambu;
+ const [mode,setMode]=useState(preset==='bed'&&!isBambu?'bed':'full');
+ const bedOnly=mode==='bed'&&!isBambu;
  const [state,setState]=useState(null);
  const [err,setErr]=useState('');
  const [view,setView]=useState('setup');
- const [opts,setOpts]=useState({axes:!bedOnly&&!isBambu,temps:!bedOnly,mesh:isBambu?'off':'probe',nozzleTarget:200,bedTarget:60});
+ const [opts,setOpts]=useState({axes:!bedOnly&&!isBambu,temps:!bedOnly,mesh:isBambu?'off':'probe',nozzleTarget:200,bedTarget:60,heatBed:true,meshBedTemp:60});
  const [confirmed,setConfirmed]=useState(false);
  const [busy,setBusy]=useState(false);
+ // What actually gets sent: "Bed level only" ignores the movement and heater choices
+ const meshMode=bedOnly&&opts.mesh==='off'?'probe':opts.mesh;
+ const eff=bedOnly
+  ?{axes:false,temps:false,mesh:meshMode,meshBedTemp:meshMode==='probe'&&opts.heatBed?opts.meshBedTemp:0}
+  :{axes:opts.axes,temps:opts.temps,mesh:opts.mesh,nozzleTarget:opts.nozzleTarget,bedTarget:opts.bedTarget,meshBedTemp:0};
  const job=state?.job;
  const running=state?.running;
 
@@ -204,7 +210,7 @@ export function StressTestModal({p,onClose,canControl,preset}){
  async function start(){
   setBusy(true);setErr('');
   try{
-   await api('/printers/'+p.id+'/stress-test',{method:'POST',body:JSON.stringify({...opts,confirm:true})});
+   await api('/printers/'+p.id+'/stress-test',{method:'POST',body:JSON.stringify({...eff,confirm:true})});
    setView('run');setConfirmed(false);
    await load();
   }catch(e){setErr(e.message)}finally{setBusy(false)}
@@ -218,8 +224,9 @@ export function StressTestModal({p,onClose,canControl,preset}){
  }
  const busyPrinter=['printing','paused','runout'].includes(p.status);
  const offline=!p.connected;
- const nothing=!opts.axes&&!opts.temps&&opts.mesh==='off';
- const moves=opts.axes||opts.mesh==='probe';
+ const nothing=!eff.axes&&!eff.temps&&eff.mesh==='off';
+ const moves=eff.axes||eff.mesh==='probe';
+ const heats=eff.temps||eff.meshBedTemp>0;
 
  return <div className="modalBackdrop" onClick={e=>{if(e.target===e.currentTarget&&!busy)onClose()}}>
   <div className="modalCard ftModal" role="dialog" aria-modal="true" aria-labelledby="stress-title">
@@ -235,9 +242,24 @@ export function StressTestModal({p,onClose,canControl,preset}){
     {err&&<div className="ftNotice is-error" role="alert">{err}</div>}
     {!state&&!err&&<p className="ftEmpty">Loading…</p>}
     {state&&view==='setup'&&!running&&<>
-     <p className="ftLead">{isBambu?<>Heats the nozzle and bed, measures how long they take to reach the target and how steady they stay, and grades each <b>pass</b>, <b>check</b> or <b>fail</b>.</>:bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. You can add the movement and heater tests below.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
+     <p className="ftLead">{isBambu?<>Heats the nozzle and bed, measures how long they take to reach the target and how steady they stay, and grades each <b>pass</b>, <b>check</b> or <b>fail</b>.</>:bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. Nothing else is tested.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
      {isBambu&&<div className="ftNotice">Bambu Lab printers don’t share axis positions or the bed mesh over the local network, so only the <b>heater test</b> can run. Use the printer’s own calibration for motion and bed levelling.</div>}
-     <fieldset className="stressOptions">
+     {!isBambu&&<div className="stressMode" role="radiogroup" aria-label="Test type">
+      <button type="button" role="radio" aria-checked={!bedOnly} className={!bedOnly?'active':''} onClick={()=>setMode('full')}><Activity size={15}/> Full stress test</button>
+      <button type="button" role="radio" aria-checked={bedOnly} className={bedOnly?'active':''} onClick={()=>setMode('bed')}><Grid3x3 size={15}/> Bed level only</button>
+     </div>}
+     {bedOnly?<fieldset className="stressOptions">
+      <legend>Bed level</legend>
+      <div className="stressOpt"><span><Grid3x3 size={16}/><strong>Mesh</strong><small>{meshMode==='probe'?'Homes, then probes every point of the bed':'Reads the mesh already saved on the printer'}</small></span>
+       <select aria-label="Bed level source" value={meshMode} onChange={e=>setOpts(o=>({...o,mesh:e.target.value}))}>
+        <option value="probe">Probe a new mesh</option><option value="saved">Use the saved mesh (no movement)</option>
+       </select></div>
+      {meshMode==='probe'&&<label className="stressOpt"><input type="checkbox" checked={opts.heatBed} onChange={e=>setOpts(o=>({...o,heatBed:e.target.checked}))}/>
+       <span><Thermometer size={16}/><strong>Heat the bed first</strong><small>A warm bed expands, so probing at printing temperature matches your prints</small></span></label>}
+      {meshMode==='probe'&&opts.heatBed&&<div className="stressTargets">
+       <label>Bed °C<input type="number" min="40" max="100" value={opts.meshBedTemp} onChange={e=>setOpts(o=>({...o,meshBedTemp:Number(e.target.value)}))}/></label>
+      </div>}
+     </fieldset>:<fieldset className="stressOptions">
       <legend>What to test</legend>
       {!isBambu&&<label className="stressOpt"><input type="checkbox" checked={opts.axes} onChange={e=>setOpts(o=>({...o,axes:e.target.checked}))}/>
        <span><Move size={16}/><strong>X / Y / Z movement</strong><small>Homes all axes, moves each across its full range, checks endstops</small></span></label>}
@@ -251,27 +273,27 @@ export function StressTestModal({p,onClose,canControl,preset}){
        <select aria-label="Bed level test" value={opts.mesh} onChange={e=>setOpts(o=>({...o,mesh:e.target.value}))}>
         <option value="probe">Probe a new mesh</option><option value="saved">Use the saved mesh (no movement)</option><option value="off">Skip</option>
        </select></div>}
-     </fieldset>
+     </fieldset>}
      <div className="stressThresholds">
       <strong>Pass / check / fail limits</strong>
-      {!isBambu&&<span>Homing ≤ {state.limits.homeSec.pass} s / {state.limits.homeSec.warn} s</span>}
+      {!bedOnly&&<>{!isBambu&&<span>Homing ≤ {state.limits.homeSec.pass} s / {state.limits.homeSec.warn} s</span>}
       <span>Nozzle heat-up ≤ {state.limits.nozzleHeatSec.pass} s / {state.limits.nozzleHeatSec.warn} s</span>
       <span>Bed heat-up ≤ {state.limits.bedHeatSec.pass} s / {state.limits.bedHeatSec.warn} s</span>
-      <span>Temperature stability ±{state.limits.tempStabilityC.pass} °C / ±{state.limits.tempStabilityC.warn} °C</span>
+      <span>Temperature stability ±{state.limits.tempStabilityC.pass} °C / ±{state.limits.tempStabilityC.warn} °C</span></>}
       {!isBambu&&<span>Bed flatness ≤ {state.limits.meshRangeMm.pass} mm / {state.limits.meshRangeMm.warn} mm</span>}
      </div>
-     {(moves||opts.temps)&&<div className="stressWarning" role="note">
+     {(moves||heats)&&<div className="stressWarning" role="note">
       <ShieldAlert size={18}/>
-      <div><strong>The printer will {[moves&&'move',opts.temps&&'heat up'].filter(Boolean).join(' and ')}.</strong>
+      <div><strong>The printer will {[moves&&'move',heats&&'heat up'].filter(Boolean).join(' and ')}.</strong>
        <span>Clear the bed and the gantry path, keep hands away, and stay near the printer. Heaters are switched off when the test ends or is stopped.</span></div>
      </div>}
      {!canControl?<div className="ftNotice">You have view-only access to this printer.</div>
       :busyPrinter?<div className="ftNotice">The printer is {p.status}. Finish or cancel the job first.</div>
       :offline?<div className="ftNotice">The printer is offline.</div>:<>
-      {(moves||opts.temps)&&<label className="stressConfirm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> The bed is clear and I am near the printer</label>}
+      {(moves||heats)&&<label className="stressConfirm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/> The bed is clear and I am near the printer</label>}
       <div className="ftActions">
        <button className="ftBtn" onClick={onClose}>Cancel</button>
-       <button className="ftBtn primary" disabled={busy||nothing||((moves||opts.temps)&&!confirmed)} onClick={start}><Play size={15}/>{busy?'Starting…':opts.mesh!=='off'&&!opts.axes&&!opts.temps?'Check bed level':'Start stress test'}</button>
+       <button className="ftBtn primary" disabled={busy||nothing||((moves||heats)&&!confirmed)} onClick={start}><Play size={15}/>{busy?'Starting…':eff.mesh!=='off'&&!eff.axes&&!eff.temps?'Check bed level':'Start stress test'}</button>
       </div>
      </>}
     </>}

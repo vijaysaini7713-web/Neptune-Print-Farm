@@ -270,6 +270,14 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
    const th = (await query(p, 'toolhead=homed_axes')).toolhead || {};
    if (!['x', 'y', 'z'].every(a => String(th.homed_axes || '').includes(a))) await gcodeLong(job, p, 'G28', 240000);
    checkCancel(job);
+   if (job.options.meshBedTemp && !job.options.temps) {
+    setStep(job, 'mesh', { detail: `Heating the bed to ${job.options.meshBedTemp}°C before probing…` });
+    job.heated = true;
+    const heatStart = Date.now();
+    await gcodeLong(job, p, 'M190 S' + job.options.meshBedTemp, 15 * 60000);
+    setStep(job, 'mesh', { detail: `Bed at ${job.options.meshBedTemp}°C after ${Math.round((Date.now() - heatStart) / 1000)} s. Probing the bed mesh (this can take several minutes)…` });
+    checkCancel(job);
+   }
    const probeStart = Date.now();
    await gcodeLong(job, p, 'BED_MESH_CALIBRATE', 25 * 60000);
    setStep(job, 'mesh', { detail: `Probing finished in ${Math.round((Date.now() - probeStart) / 1000)} s, reading the mesh…` });
@@ -356,7 +364,9 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
     temps: Boolean(opts.temps),
     mesh: ['probe', 'saved', 'off'].includes(opts.mesh) ? opts.mesh : 'off',
     nozzleTarget: Math.round(Math.min(260, Math.max(150, Number(opts.nozzleTarget) || 200))),
-    bedTarget: Math.round(Math.min(100, Math.max(40, Number(opts.bedTarget) || 60)))
+    bedTarget: Math.round(Math.min(100, Math.max(40, Number(opts.bedTarget) || 60))),
+    // Bed level only: optionally bring the bed to printing temperature before probing
+    meshBedTemp: opts.meshBedTemp ? Math.round(Math.min(100, Math.max(40, Number(opts.meshBedTemp) || 60))) : 0
    };
    // Bambu Lab printers don't report positions or the bed mesh over LAN: heaters only
    if (getDriver?.(p)) {
