@@ -15,7 +15,7 @@ function turnsText(t){
  return `about ${n} turn${e>8?'s':''}`;
 }
 const ago=iso=>{if(!iso)return '';const s=Math.round((Date.now()-Date.parse(iso))/1000);return s<2?'just now':s+' s ago'};
-const LAYOUTS=[['corners4','4 corners'],['corners6','6 knobs (corners + middle of front and back)'],['grid9','9 knobs (3 × 3)']];
+const LAYOUTS=[['sides6','3 left + 3 right, level to centre (Neptune 4 Max)'],['corners4','4 corners'],['corners6','6 knobs (corners + middle of front and back)'],['grid9','9 knobs (3 × 3)']];
 
 export function LiveLevelling({p,canControl}){
  const [info,setInfo]=useState(null);
@@ -56,7 +56,7 @@ export function LiveLevelling({p,canControl}){
    {s?.state==='error'&&<div className="ftNotice is-error">{s.message}</div>}
    {!info.setupError&&<>
     <div className="lvlSetup">
-     <label>Knobs on this bed<select value={c.layout==='custom'?'corners4':c.layout} onChange={e=>saveConfig({layout:e.target.value,reference:0})}>{LAYOUTS.map(([k,l])=><option key={k} value={k}>{l}</option>)}</select></label>
+     <label>Knobs on this bed<select value={c.layout==='custom'?'sides6':c.layout} onChange={e=>saveConfig({layout:e.target.value})}>{LAYOUTS.map(([k,l])=><option key={k} value={k}>{l}</option>)}</select></label>
      <label>Level everything to<select value={c.reference} onChange={e=>saveConfig({reference:Number(e.target.value)})}>{c.points.map((x,i)=><option key={i} value={i}>{x.name}</option>)}</select></label>
      <label>Knob thread<select value={c.thread} onChange={e=>saveConfig({thread:e.target.value})}>{Object.entries(info.threads).map(([k,v])=><option key={k} value={k}>{k} ({v} mm per turn)</option>)}</select></label>
      <label>Close enough at<select value={c.tolerance} onChange={e=>saveConfig({tolerance:Number(e.target.value)})}>{[0.02,0.03,0.05,0.1].map(v=><option key={v} value={v}>±{v} mm</option>)}</select></label>

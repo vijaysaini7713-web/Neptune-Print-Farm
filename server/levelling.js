@@ -20,6 +20,8 @@ export function layoutPoints(layout, min, max) {
  const xm = Math.round((x0 + x1) / 2), ym = Math.round((y0 + y1) / 2);
  const pt = (name, x, y) => ({ name, x: Math.round(x), y: Math.round(y) });
  const corners = [pt('Front left', x0, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back left', x0, y1)];
+ // Neptune 4 Max style: three knobs down each side, levelled to the bed centre
+ if (layout === 'sides6') return [pt('Left front', x0, y0), pt('Left middle', x0, ym), pt('Left back', x0, y1), pt('Right front', x1, y0), pt('Right middle', x1, ym), pt('Right back', x1, y1), pt('Centre', xm, ym)];
  if (layout === 'corners6') return [pt('Front left', x0, y0), pt('Front middle', xm, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back middle', xm, y1), pt('Back left', x0, y1)];
  if (layout === 'grid9') return [...corners, pt('Front middle', xm, y0), pt('Right middle', x1, ym), pt('Back middle', xm, y1), pt('Left middle', x0, ym), pt('Centre', xm, ym)];
  return corners;
@@ -80,12 +82,13 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
 
  function configFor(printerId, setup) {
   const c = saved[printerId] || {};
-  const layout = ['corners4', 'corners6', 'grid9', 'custom'].includes(c.layout) ? c.layout : 'corners4';
+  const layout = ['sides6', 'corners4', 'corners6', 'grid9', 'custom'].includes(c.layout) ? c.layout : 'sides6';
   const points = layout === 'custom' && Array.isArray(c.points) && c.points.length >= 3 ? c.points
    : setup ? layoutPoints(layout, setup.min, setup.max) : (c.points || []);
   return {
    layout, points,
-   reference: Math.min(Math.max(0, Number(c.reference) || 0), Math.max(0, points.length - 1)),
+   // Default reference: the centre for the side layout, else the first knob
+   reference: Math.min(Math.max(0, c.reference != null ? Number(c.reference) || 0 : layout === 'sides6' ? points.findIndex(x => x.name === 'Centre') : 0), Math.max(0, points.length - 1)),
    thread: THREADS[c.thread] ? c.thread : 'M4',
    tolerance: [0.02, 0.03, 0.05, 0.1].includes(Number(c.tolerance)) ? Number(c.tolerance) : LEVEL_DEFAULTS.tolerance
   };
@@ -223,7 +226,7 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
   saveConfig(printerId, body) {
    if (this.isActive(printerId)) throw Error('Finish levelling before changing the knob layout');
    const c = { ...(saved[printerId] || {}) };
-   if (['corners4', 'corners6', 'grid9', 'custom'].includes(body.layout)) c.layout = body.layout;
+   if (['sides6', 'corners4', 'corners6', 'grid9', 'custom'].includes(body.layout)) { if (body.layout !== c.layout) delete c.reference; c.layout = body.layout; }
    if (Array.isArray(body.points)) {
     const pts = body.points.slice(0, 12).map((x, i) => ({ name: String(x.name || 'Knob ' + (i + 1)).slice(0, 30), x: Number(x.x), y: Number(x.y) }));
     if (pts.some(x => !Number.isFinite(x.x) || !Number.isFinite(x.y))) throw Error('Every knob needs an X and Y position');
