@@ -12,6 +12,7 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { createMaintenance, SEVERITIES, CATEGORIES, CHECK_INTERVAL_MS } from './maintenance.js';
 import { createStressTests } from './stresstest.js';
+import { createLevelling } from './levelling.js';
 import { createDiscovery, probeMoonraker, localSubnets } from './discovery.js';
 import { createMailer, verifyEmail, resetEmail, testEmail } from './mailer.js';
 import { createBambuManager, normalizeBambu, bambuModelName, describePrintError, hmsLink, BAMBU_PORT } from './bambu.js';
@@ -143,6 +144,12 @@ const stressTests=createStressTests({file:path.join(dataDir,'stress_tests.json')
   record(job.printerId,'command',`${job.printerName}: Stress test finished — ${job.verdict}`);
  }});
 const discovery=createDiscovery({});
+// Live bed levelling: probe parked over one knob, re-probing while you turn it
+const levelling=createLevelling({file:path.join(dataDir,'level_points.json'),getPrinter:id=>printers.find(p=>p.id===id),getCurrent:id=>current.get(id),
+ isBusy:id=>stressTests.isRunning(id)?'A stress test is running on this printer. Stop it first.':null,
+ onEvent:(id,msg)=>{const p=printers.find(x=>x.id===id);record(id,'command',`${p?.name||id}: ${msg}`)}});
+// One place that says what is keeping a printer busy (stress test or levelling)
+const machineBusy=id=>stressTests.isRunning(id)?'A stress test is running on this printer. Stop it first.':levelling.isActive(id)?'Live bed levelling is running on this printer. Finish it first.':null;
 const secret=process.env.JWT_SECRET,password=process.env.ADMIN_PASSWORD;
 if(!secret||secret.length<32||!password||password.startsWith('replace-with')||password.startsWith('change-this')){console.error('Set ADMIN_PASSWORD and a 32+ character JWT_SECRET in .env');process.exit(1)}
 const passwordHash=bcrypt.hashSync(password,11);
@@ -1337,7 +1344,8 @@ app.post(['/api/printers/:id/command', '/api/printers/:id/control'],auth,async(r
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
  if(!ownsPrinter(req.user,p))return res.status(403).json({error:req.user?.role==='member'?'You can only control printers you added':'Guest accounts have view-only access. Printer controls, pausing, stopping, and G-code commands are disabled.'});
- if(stressTests.isRunning(p.id)&&!['emergency_stop','cooldown'].includes(req.body?.action))return res.status(409).json({error:'A stress test is running on this printer. Stop it first.'});
+ if(machineBusy(p.id)&&!['emergency_stop','cooldown'].includes(req.body?.action))return res.status(409).json({error:machineBusy(p.id)});
+ if(req.body?.action==='emergency_stop')levelling.stop(p.id);
  const {action,gcode}=req.body||{};
  if(isBambu(p)){
   try{
@@ -1449,7 +1457,7 @@ app.post('/api/printers/:id/print-file',auth,async(req,res)=>{
  const p=printers.find(x=>x.id===req.params.id);
  if(!p||!p.enabled||!validHost(p.host))return res.status(404).json({error:'Printer not found or disabled'});
  if(!ownsPrinter(req.user,p))return res.status(403).json({error:'Guest accounts have view-only access'});
- if(stressTests.isRunning(p.id))return res.status(409).json({error:'A stress test is running on this printer. Stop it first.'});
+ if(machineBusy(p.id))return res.status(409).json({error:machineBusy(p.id)});
 
  const cur=current.get(p.id);
  if(cur&&(cur.status==='printing'||cur.status==='paused')){
@@ -2307,7 +2315,7 @@ app.post('/api/printers',requireManager,async(req,res)=>{
  res.json({ok:true,printer:publicPrinter(printer)});
 });
 app.delete('/api/printers/:id',requireControl,(req,res)=>{
- if(stressTests.isRunning(req.printer.id))return res.status(409).json({error:'Stop the stress test first'});
+ if(machineBusy(req.printer.id))return res.status(409).json({error:machineBusy(req.printer.id)});
  printers=printers.filter(p=>p.id!==req.printer.id);save(configFile,printers);
  current.delete(req.printer.id);last.delete(req.printer.id);
  record(req.printer.id,'command',`${req.printer.name}: Removed from the farm by ${req.user.email}`);
@@ -2393,6 +2401,7 @@ app.get('/api/printers/:id/stress-test',auth,(req,res)=>{
 });
 app.post('/api/printers/:id/stress-test',requireControl,(req,res)=>{
  if(req.body?.confirm!==true)return res.status(400).json({error:'Confirm that the printer may move and heat before starting'});
+ if(levelling.isActive(req.printer.id))return res.status(409).json({error:'Live bed levelling is running on this printer. Finish it first.'});
  try{
   const job=stressTests.start(req.printer.id,req.body||{},req.user);
   record(req.printer.id,'command',`${req.printer.name}: Stress test started by ${req.user.email}`);
@@ -2402,6 +2411,21 @@ app.post('/api/printers/:id/stress-test',requireControl,(req,res)=>{
 app.post('/api/printers/:id/stress-test/cancel',requireControl,(req,res)=>{
  res.json({ok:stressTests.cancel(req.printer.id)});
 });
+// ---- Live bed levelling -----------------------------------------------------------
+app.get('/api/printers/:id/level',auth,async(req,res)=>{
+ const p=printers.find(x=>x.id===req.params.id);
+ if(!p||!canSeePrinter(req.user,p))return res.status(404).json({error:'Printer not found'});
+ try{res.json({...await levelling.info(p.id),threads:levelling.THREADS,defaults:levelling.LEVEL_DEFAULTS,canControl:ownsPrinter(req.user,p)})}catch(e){res.status(400).json({error:e.message})}
+});
+app.put('/api/printers/:id/level/config',requireControl,(req,res)=>{try{res.json({ok:true,config:levelling.saveConfig(req.printer.id,req.body||{})})}catch(e){res.status(400).json({error:e.message})}});
+app.post('/api/printers/:id/level/start',requireControl,async(req,res)=>{
+ if(req.body?.confirm!==true)return res.status(400).json({error:'Confirm that the printer may move before starting'});
+ try{res.json({ok:true,session:await levelling.start(req.printer.id,req.body||{},req.user)})}catch(e){res.status(400).json({error:e.message})}
+});
+app.post('/api/printers/:id/level/measure',requireControl,(req,res)=>{try{res.json({ok:true,session:levelling.measureAll(req.printer.id)})}catch(e){res.status(400).json({error:e.message})}});
+app.post('/api/printers/:id/level/live',requireControl,(req,res)=>{try{res.json({ok:true,session:levelling.live(req.printer.id,req.body?.index)})}catch(e){res.status(400).json({error:e.message})}});
+app.post('/api/printers/:id/level/stop',requireControl,(req,res)=>res.json({ok:levelling.stop(req.printer.id)}));
+
 app.get('/api/stress-tests',auth,(req,res)=>res.json(stressTests.history(req.user.role==='admin'?null:visiblePrinterIds(req.user))));
 app.get('/api/stress-tests/:id',auth,(req,res)=>{
  const r=stressTests.report(req.params.id);

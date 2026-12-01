@@ -1,7 +1,8 @@
 // Maintenance log, printer stress test and LAN printer discovery.
 import React,{useEffect,useMemo,useRef,useState} from 'react';
-import{Wrench,RefreshCw,CheckCircle2,Undo2,Trash2,Search,AlertTriangle,OctagonAlert,CircleAlert,Info,Activity,X,Play,Square,Thermometer,Move,Grid3x3,History,ShieldAlert,Radar,Plus,Printer,Wifi,Check,ScanSearch,ChevronRight,Flame}from'lucide-react';
+import{Wrench,RefreshCw,CheckCircle2,Undo2,Trash2,Search,AlertTriangle,OctagonAlert,CircleAlert,Info,Activity,X,Play,Square,Thermometer,Move,Grid3x3,History,ShieldAlert,Radar,Plus,Printer,Wifi,Check,ScanSearch,ChevronRight,Flame,Crosshair}from'lucide-react';
 import {api} from './api.js';
+import {LiveLevelling} from './levelling.jsx';
 
 // ---- Shared bits ---------------------------------------------------------------
 const SEV_META={
@@ -172,8 +173,9 @@ export function MaintenancePage({printers,canEdit,onOpenStressTest}){
 // ---- Stress test ---------------------------------------------------------------
 export function StressTestModal({p,onClose,canControl,preset}){
  const isBambu=p.type==='bambu';
- const [mode,setMode]=useState(preset==='bed'&&!isBambu?'bed':'full');
+ const [mode,setMode]=useState(isBambu?'full':preset==='bed'?'bed':preset==='level'?'live':'full');
  const bedOnly=mode==='bed'&&!isBambu;
+ const liveMode=mode==='live'&&!isBambu;
  const [state,setState]=useState(null);
  const [err,setErr]=useState('');
  const [view,setView]=useState('setup');
@@ -196,6 +198,8 @@ export function StressTestModal({p,onClose,canControl,preset}){
   }catch(e){setErr(e.message)}
  }
  useEffect(()=>{load()},[p.id]);
+ // A levelling session in progress: open straight into it
+ useEffect(()=>{if(isBambu)return;api('/printers/'+p.id+'/level').then(r=>{if(r.session&&!['stopped','error'].includes(r.session.state))setMode('live')}).catch(()=>{})},[p.id]);
  useEffect(()=>{
   if(!running)return;
   const t=setInterval(load,1500);
@@ -231,23 +235,25 @@ export function StressTestModal({p,onClose,canControl,preset}){
  return <div className="modalBackdrop" onClick={e=>{if(e.target===e.currentTarget&&!busy)onClose()}}>
   <div className="modalCard ftModal" role="dialog" aria-modal="true" aria-labelledby="stress-title">
    <div className="ftModalHead">
-    <div><h2 id="stress-title">{bedOnly?<><Grid3x3 size={18}/> Bed level check</>:<><Activity size={18}/> Stress test</>}</h2><p>{p.name}{p.host?' · '+p.host:''}</p></div>
+    <div><h2 id="stress-title">{liveMode?<><Crosshair size={18}/> Live bed levelling</>:bedOnly?<><Grid3x3 size={18}/> Bed level check</>:<><Activity size={18}/> Stress test</>}</h2><p>{p.name}{p.host?' · '+p.host:''}</p></div>
     <button className="iconButton" aria-label="Close" onClick={onClose}><X size={18}/></button>
    </div>
-   {job&&!running&&<nav className="ftTabs inModal" aria-label="Stress test">
+   {job&&!running&&!liveMode&&<nav className="ftTabs inModal" aria-label="Stress test">
     <button className={view==='setup'?'active':''} onClick={()=>setView('setup')}><Play size={14}/> New test</button>
     <button className={view!=='setup'?'active':''} onClick={()=>setView('run')}><History size={14}/> Last report</button>
    </nav>}
    <div className="ftModalBody">
     {err&&<div className="ftNotice is-error" role="alert">{err}</div>}
     {!state&&!err&&<p className="ftEmpty">Loading…</p>}
-    {state&&view==='setup'&&!running&&<>
+    {!isBambu&&!running&&(liveMode||view==='setup')&&<div className="stressMode is-three" role="radiogroup" aria-label="Test type">
+     <button type="button" role="radio" aria-checked={mode==='full'} className={mode==='full'?'active':''} onClick={()=>setMode('full')}><Activity size={15}/> Full stress test</button>
+     <button type="button" role="radio" aria-checked={mode==='bed'} className={mode==='bed'?'active':''} onClick={()=>setMode('bed')}><Grid3x3 size={15}/> Bed level only</button>
+     <button type="button" role="radio" aria-checked={liveMode} className={liveMode?'active':''} onClick={()=>setMode('live')}><Crosshair size={15}/> Live levelling</button>
+    </div>}
+    {liveMode&&!running&&<LiveLevelling p={p} canControl={canControl}/>}
+    {state&&view==='setup'&&!running&&!liveMode&&<>
      <p className="ftLead">{isBambu?<>Heats the nozzle and bed, measures how long they take to reach the target and how steady they stay, and grades each <b>pass</b>, <b>check</b> or <b>fail</b>.</>:bedOnly?<>Probes the bed and shows every point as a height map, so you can see which corner is high or low. Flatness up to <b>{state.limits.meshRangeMm.pass} mm</b> passes. Nothing else is tested.</>:<>Checks the motion system, the heaters and the bed level, and grades each part <b>pass</b>, <b>check</b> or <b>fail</b>.</>}</p>
      {isBambu&&<div className="ftNotice">Bambu Lab printers don’t share axis positions or the bed mesh over the local network, so only the <b>heater test</b> can run. Use the printer’s own calibration for motion and bed levelling.</div>}
-     {!isBambu&&<div className="stressMode" role="radiogroup" aria-label="Test type">
-      <button type="button" role="radio" aria-checked={!bedOnly} className={!bedOnly?'active':''} onClick={()=>setMode('full')}><Activity size={15}/> Full stress test</button>
-      <button type="button" role="radio" aria-checked={bedOnly} className={bedOnly?'active':''} onClick={()=>setMode('bed')}><Grid3x3 size={15}/> Bed level only</button>
-     </div>}
      {bedOnly?<fieldset className="stressOptions">
       <legend>Bed level</legend>
       <div className="stressOpt"><span><Grid3x3 size={16}/><strong>Mesh</strong><small>{meshMode==='probe'?'Homes, then probes every point of the bed':'Reads the mesh already saved on the printer'}</small></span>
@@ -297,7 +303,7 @@ export function StressTestModal({p,onClose,canControl,preset}){
       </div>
      </>}
     </>}
-    {state&&view!=='setup'&&job&&<>
+    {state&&view!=='setup'&&job&&!liveMode&&<>
      {running&&<div className="stressRunBar">
       <span><RefreshCw size={15} className="spin"/> Test running — started {ago(job.startedAt)}</span>
       <div><button className="ftBtn" onClick={stop} disabled={job.cancelRequested}><Square size={14}/>{job.cancelRequested?'Stopping after this step…':'Stop test'}</button>
