@@ -242,7 +242,7 @@ export function StressTestModal({p,onClose,canControl,preset}){
       {!isBambu&&<label className="stressOpt"><input type="checkbox" checked={opts.axes} onChange={e=>setOpts(o=>({...o,axes:e.target.checked}))}/>
        <span><Move size={16}/><strong>X / Y / Z movement</strong><small>Homes all axes, moves each across its full range, checks endstops</small></span></label>}
       <label className="stressOpt"><input type="checkbox" checked={opts.temps} onChange={e=>setOpts(o=>({...o,temps:e.target.checked}))}/>
-       <span><Thermometer size={16}/><strong>Hotend &amp; bed temperature</strong><small>Time to reach target, then holds {state.limits.holdSec} s to measure stability</small></span></label>
+       <span><Thermometer size={16}/><strong>Hotend &amp; bed temperature</strong><small>Time to reach target, then {state.limits.settleSec?`settles ${state.limits.settleSec} s and `:''}holds {state.limits.holdSec} s to measure stability</small></span></label>
       {opts.temps&&<div className="stressTargets">
        <label>Nozzle °C<input type="number" min="150" max="260" value={opts.nozzleTarget} onChange={e=>setOpts(o=>({...o,nozzleTarget:Number(e.target.value)}))}/></label>
        <label>Bed °C<input type="number" min="40" max="100" value={opts.bedTarget} onChange={e=>setOpts(o=>({...o,bedTarget:Number(e.target.value)}))}/></label>
@@ -314,7 +314,7 @@ export function StressReport({job}){
    {key==='axes'&&travel?.moves?.length>0&&<table className="ftTable">
     <caption>Travel moves</caption>
     <thead><tr><th>Move</th><th>Distance</th><th>Time</th><th>Expected</th><th>Result</th></tr></thead>
-    <tbody>{travel.moves.map((m,i)=><tr key={i}><td>{m.label}</td><td>{m.distance} mm</td><td>{m.seconds} s</td><td>≤ {m.expected} s</td><td><StatusPill status={m.status}/></td></tr>)}</tbody>
+    <tbody>{travel.moves.map((m,i)=><tr key={i}><td>{m.label}</td><td>{m.distance} mm</td><td>{m.seconds} s</td><td>{m.expected==null?'—':'≤ '+m.expected+' s'}</td><td><StatusPill status={m.status}/></td></tr>)}</tbody>
    </table>}
    {key==='temps'&&(temps||live)&&<div className="tempCharts">
     {['nozzle','bed'].map(h=>{
@@ -326,7 +326,8 @@ export function StressReport({job}){
       <TempChart samples={samples} target={target}/>
       {m&&<dl className="tempFacts">
        <div><dt>Time to {m.target}°C</dt><dd>{m.reachedSec==null?'Not reached':secs(m.reachedSec)} <StatusPill status={m.timeStatus}/></dd></div>
-       <div><dt>Stability</dt><dd>{m.maxDeviation==null?'—':'±'+m.maxDeviation+' °C'} <StatusPill status={m.stableStatus}/></dd></div>
+       <div><dt title={m.holdSec?`Largest drift from target over ${m.holdSec} s, after a ${m.settleSec} s settle`:undefined}>Stability</dt><dd>{m.maxDeviation==null?'—':'±'+m.maxDeviation+' °C'} <StatusPill status={m.stableStatus}/></dd></div>
+       {m.overshoot!=null&&<div><dt>Overshoot</dt><dd>{m.overshoot>0?'+'+m.overshoot+' °C':'None'}</dd></div>}
        <div><dt>Heat rate</dt><dd>{m.rate==null?'—':m.rate+' °C/min'}</dd></div>
       </dl>}
      </div>;

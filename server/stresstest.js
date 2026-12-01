@@ -11,6 +11,7 @@ export const LIMITS = {
  bedHeatSec: { pass: 300, warn: 600, timeout: 900 },
  tempStabilityC: { pass: 1.5, warn: 3 },        // max deviation while holding target
  holdSec: 45,
+ settleSec: 20,                                 // overshoot right after reaching target isn't counted
  meshRangeMm: { pass: 0.25, warn: 0.5 }         // highest minus lowest probe point
 };
 const MAX_HISTORY = 100;
@@ -45,6 +46,40 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
   return data.result?.status || {};
  }
 
+ // Neptune printers put Moonraker behind nginx, which drops any request after 60 s
+ // (HTTP 504) while Klipper keeps running the command. For long commands, treat
+ // that as "still running", wait until Klipper is idle again, then check the
+ // console for an error from that command.
+ async function consoleTail(p, count) {
+  const r = await fetch(base(p) + '/server/gcode_store?count=' + count, { signal: AbortSignal.timeout(5000) });
+  const data = await r.json().catch(() => ({}));
+  return data.result?.gcode_store || [];
+ }
+ async function gcodeLong(job, p, script, maxMs) {
+  if (getDriver?.(p)) return gcode(p, script, maxMs);
+  const started = Date.now();
+  let lastTime = 0;
+  try { lastTime = (await consoleTail(p, 1)).at(-1)?.time || 0; } catch {}
+  try {
+   await gcode(p, script, maxMs);
+  } catch (e) {
+   if (!/HTTP 50[234]|timeout|aborted|fetch failed/i.test(e.message)) throw e;
+   let idleCount = 0;
+   while (idleCount < 2) {
+    checkCancel(job);
+    if (Date.now() - started > maxMs) throw Error(`"${script}" did not finish within ${Math.round(maxMs / 60000)} min`);
+    await sleep(3000);
+    let st;
+    try { st = await query(p, 'idle_timeout=state&webhooks=state,state_message'); } catch { idleCount = 0; continue; }
+    if (st.webhooks?.state === 'shutdown') throw Error('Printer shut down: ' + String(st.webhooks.state_message || '').split('\n')[0]);
+    idleCount = st.idle_timeout?.state === 'Printing' ? 0 : idleCount + 1;
+   }
+  }
+  let errors = [];
+  try { errors = (await consoleTail(p, 60)).filter(x => x.time > lastTime && x.type === 'response' && /^!!/.test(x.message || '')); } catch {}
+  if (errors.length) throw Error(errors.at(-1).message.replace(/^!!\s*/, '').split('\n')[0]);
+ }
+
  function step(job, key) { return job.steps.find(s => s.key === key); }
  function setStep(job, key, patch) { Object.assign(step(job, key), patch); job.updatedAt = new Date().toISOString(); }
  function checkCancel(job) { if (job.cancelRequested) throw Object.assign(Error('Stopped by user'), { cancelled: true }); }
@@ -54,8 +89,9 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
   setStep(job, 'home', { status: 'running', detail: 'Homing X, Y and Z (G28)…' });
   let t = Date.now();
   try {
-   await gcode(p, 'G28', 240000);
+   await gcodeLong(job, p, 'G28', 240000);
   } catch (e) {
+   if (e.cancelled) throw e;
    setStep(job, 'home', { status: 'fail', detail: 'Homing failed: ' + e.message });
    setStep(job, 'travel', { status: 'skipped', detail: 'Skipped: the printer did not home' });
    setStep(job, 'endstops', { status: 'skipped', detail: 'Skipped: the printer did not home' });
@@ -110,7 +146,7 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
    // Allow ~1.5 s for the request round trip and acceleration on short moves
    const factor = dist > 1 ? seconds / (expected + 1.5) : 1;
    const status = error ? 'fail' : grade(factor, LIMITS.travelSlowFactor);
-   results.push({ axis: mv.axis, label: mv.label, distance: round(dist), seconds: round(seconds, 2), expected: round(expected + 1.5, 2), status, error });
+   results.push({ axis: mv.axis, label: mv.label, distance: round(dist), seconds: round(seconds, 2), expected: dist > 1 ? round(expected + 1.5, 2) : null, status, error });
    setStep(job, 'travel', { metrics: { moves: results, range: { x: [x0, x1], y: [y0, y1], z: [10, zTop] } } });
    if (error) break;
   }
@@ -149,8 +185,8 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
   await gcode(p, `M104 S${nozzle}\nM140 S${bed}`);
   const start = Date.now();
   const h = {
-   nozzle: { target: nozzle, startTemp: null, reachedSec: null, hold: [], samples: [], limits: LIMITS.nozzleHeatSec, done: false },
-   bed: { target: bed, startTemp: null, reachedSec: null, hold: [], samples: [], limits: LIMITS.bedHeatSec, done: false }
+   nozzle: { target: nozzle, startTemp: null, reachedSec: null, hold: [], overshoot: 0, samples: [], limits: LIMITS.nozzleHeatSec, done: false },
+   bed: { target: bed, startTemp: null, reachedSec: null, hold: [], overshoot: 0, samples: [], limits: LIMITS.bedHeatSec, done: false }
   };
   job.live = h;
   while (!(h.nozzle.done && h.bed.done)) {
@@ -168,8 +204,10 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
     x.current = round(temp); x.power = round((obj.power || 0) * 100, 0);
     if (x.reachedSec == null && temp >= x.target - 1.5) x.reachedSec = round(sec, 0);
     if (x.reachedSec != null) {
-     x.hold.push(temp - x.target);
-     if (sec - x.reachedSec >= LIMITS.holdSec) x.done = true;
+     const held = sec - x.reachedSec;
+     if (held < LIMITS.settleSec) x.overshoot = Math.max(x.overshoot, temp - x.target);
+     else x.hold.push(temp - x.target);
+     if (held >= LIMITS.settleSec + LIMITS.holdSec) x.done = true;
     } else if (sec > x.limits.timeout) x.done = true;
    }
    job.updatedAt = new Date().toISOString();
@@ -188,7 +226,7 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
    statuses.push(status);
    result[key] = {
     label, target: x.target, startTemp: x.startTemp, reachedSec: x.reachedSec, timeStatus,
-    maxDeviation: round(maxDev, 2), stableStatus, status,
+    maxDeviation: round(maxDev, 2), stableStatus, status, overshoot: round(x.overshoot, 1), holdSec: LIMITS.holdSec, settleSec: LIMITS.settleSec,
     rate: x.reachedSec ? round((x.target - x.startTemp) / x.reachedSec * 60, 1) : null, // °C per minute
     samples: x.samples
    };
@@ -230,9 +268,11 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
   setStep(job, 'mesh', { status: 'running', detail: mode === 'probe' ? 'Probing the bed mesh (this can take several minutes)…' : 'Reading the saved bed mesh…' });
   if (mode === 'probe') {
    const th = (await query(p, 'toolhead=homed_axes')).toolhead || {};
-   if (!['x', 'y', 'z'].every(a => String(th.homed_axes || '').includes(a))) await gcode(p, 'G28', 240000);
+   if (!['x', 'y', 'z'].every(a => String(th.homed_axes || '').includes(a))) await gcodeLong(job, p, 'G28', 240000);
    checkCancel(job);
-   await gcode(p, 'BED_MESH_CALIBRATE', 25 * 60000);
+   const probeStart = Date.now();
+   await gcodeLong(job, p, 'BED_MESH_CALIBRATE', 25 * 60000);
+   setStep(job, 'mesh', { detail: `Probing finished in ${Math.round((Date.now() - probeStart) / 1000)} s, reading the mesh…` });
   }
   const bm = (await query(p, 'bed_mesh')).bed_mesh || {};
   let matrix = bm.probed_matrix, profile = bm.profile_name || '';
@@ -281,10 +321,10 @@ export function createStressTests({ file, getPrinter, getCurrent, onFinished, ge
    job.status = e.cancelled ? 'cancelled' : 'failed';
    job.error = e.message;
    const running = job.steps.find(s => s.status === 'running');
-   if (running) Object.assign(running, { status: e.cancelled ? 'skipped' : 'fail', detail: (e.cancelled ? 'Stopped: ' : 'Failed: ') + e.message });
+   if (running) Object.assign(running, { status: e.cancelled ? 'skipped' : 'fail', detail: (e.cancelled ? 'Stopped: ' : 'Failed: ') + e.message + (e.cancelled && running.key === 'mesh' ? '. The printer finishes the probing pass it already started; use Emergency stop to halt it at once.' : '') });
    if (job.steps[0].status === 'running' || job.steps[0].status === 'pending') job.steps[0].status = 'fail';
   } finally {
-   if (job.heated || job.options.mesh === 'probe') await gcode(p, 'M104 S0\nM140 S0').catch(() => {});
+   if (job.heated || job.options.mesh === 'probe') await gcode(p, 'M104 S0\nM140 S0', 8000).catch(() => {}); // queued in Klipper even if the reply is slow
    for (const s of job.steps) if (s.status === 'pending') { s.status = 'skipped'; s.detail = s.detail || (job.status === 'done' ? 'Not selected' : 'Not run'); }
    job.live = null;
    job.finishedAt = new Date().toISOString();
