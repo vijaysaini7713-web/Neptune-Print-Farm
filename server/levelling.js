@@ -19,7 +19,7 @@ const round3 = n => typeof n === 'number' ? Math.round(n * 1000) / 1000 : null;
 // positions: left knobs x 38, right x 392; front y 34, middle 210, back 388.
 // These match the community screws_tilt_adjust config for this printer once the
 // probe offset (-24.25, +20.45) is applied, and the probe can reach every one.
-export const N4MAX_KNOBS = { left: 38, right: 392, front: 34, middle: 210, back: 388 };
+export const N4MAX_KNOBS = { left: 38, right: 392, front: 34, middle: 210, back: 388, centreX: 214.75 };
 const isN4Max = axisMax => Array.isArray(axisMax) && axisMax[0] >= 415 && axisMax[1] >= 415;
 
 export function layoutPoints(layout, min, max, axisMax) {
@@ -28,11 +28,11 @@ export function layoutPoints(layout, min, max, axisMax) {
  const pt = (name, x, y) => ({ name, x: Math.round(x), y: Math.round(y) });
  const corners = [pt('Front left', x0, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back left', x0, y1)];
  // Neptune 4 Max style: three knobs down each side, levelled to the bed centre
- // Three knobs down each side. The centre is not a knob: it moves whenever any knob
- // turns, so it can't be the reference (that made "Measure all" undo the work).
+ // Three knobs down each side plus the centre knob, which is the reference on the
+ // Neptune 4 Max (as in its screws_tilt_adjust config): level the six to the centre.
  if (layout === 'sides6') {
-  const k = isN4Max(axisMax) ? N4MAX_KNOBS : { left: x0, right: x1, front: y0, middle: ym, back: y1 };
-  return [pt('Left front', k.left, k.front), pt('Left middle', k.left, k.middle), pt('Left back', k.left, k.back), pt('Right front', k.right, k.front), pt('Right middle', k.right, k.middle), pt('Right back', k.right, k.back)];
+  const k = isN4Max(axisMax) ? N4MAX_KNOBS : { left: x0, right: x1, front: y0, middle: ym, back: y1, centreX: xm };
+  return [pt('Left front', k.left, k.front), pt('Left middle', k.left, k.middle), pt('Left back', k.left, k.back), pt('Right front', k.right, k.front), pt('Right middle', k.right, k.middle), pt('Right back', k.right, k.back), pt('Centre', k.centreX, k.middle)];
  }
  if (layout === 'corners6') return [pt('Front left', x0, y0), pt('Front middle', xm, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back middle', xm, y1), pt('Back left', x0, y1)];
  if (layout === 'grid9') return [...corners, pt('Front middle', xm, y0), pt('Right middle', x1, ym), pt('Back middle', xm, y1), pt('Left middle', x0, ym), pt('Centre', xm, ym)];
@@ -100,8 +100,8 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
   return {
    layout, points,
    // Default reference: the centre for the side layout, else the first knob
-   // Reference is always a real knob; Left front by default, like Klipper's screw1
-   reference: Math.min(Math.max(0, c.reference != null && c.refVersion === 2 ? Number(c.reference) || 0 : 0), Math.max(0, points.length - 1)),
+   // Default reference: the centre knob when there is one (Neptune 4 Max), else the first knob
+   reference: Math.min(Math.max(0, c.reference != null && c.refVersion === 2 ? Number(c.reference) || 0 : Math.max(0, points.findIndex(x => x.name === 'Centre'))), Math.max(0, points.length - 1)),
    // Which way a clockwise turn moves the bed here: learnt once at the printer
    cwRaises: typeof c.cwRaises === 'boolean' ? c.cwRaises : null,
    thread: THREADS[c.thread] ? c.thread : 'M4',
