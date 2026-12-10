@@ -388,3 +388,8 @@ button.lvlKnob:focus-visible{outline:2px solid var(--farm-accent);outline-offset
  .lvlKnob strong{font-size:10.5px}
  .lvlBig{font-size:36px}
 }
+
+/* Live levelling: teach which way a clockwise turn moves the bed */
+.lvlTeach {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;padding:9px 11px;border-radius:10px;
+ background:color-mix(in srgb,var(--farm-blue,#3b82f6) 10%,transparent);font-size:12.5px;line-height:1.45}
+.lvlTeach>span {flex:1 1 220px;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}

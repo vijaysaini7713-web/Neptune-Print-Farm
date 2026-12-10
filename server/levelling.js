@@ -15,13 +15,25 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const round3 = n => typeof n === 'number' ? Math.round(n * 1000) / 1000 : null;
 
 // Knob layouts inside the area the probe can reach (the bed mesh area)
-export function layoutPoints(layout, min, max) {
+// Where the six knobs really are on an Elegoo Neptune 4 Max (420 mm bed), as probe
+// positions: left knobs x 38, right x 392; front y 34, middle 210, back 388.
+// These match the community screws_tilt_adjust config for this printer once the
+// probe offset (-24.25, +20.45) is applied, and the probe can reach every one.
+export const N4MAX_KNOBS = { left: 38, right: 392, front: 34, middle: 210, back: 388 };
+const isN4Max = axisMax => Array.isArray(axisMax) && axisMax[0] >= 415 && axisMax[1] >= 415;
+
+export function layoutPoints(layout, min, max, axisMax) {
  const [x0, y0] = min, [x1, y1] = max;
  const xm = Math.round((x0 + x1) / 2), ym = Math.round((y0 + y1) / 2);
  const pt = (name, x, y) => ({ name, x: Math.round(x), y: Math.round(y) });
  const corners = [pt('Front left', x0, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back left', x0, y1)];
  // Neptune 4 Max style: three knobs down each side, levelled to the bed centre
- if (layout === 'sides6') return [pt('Left front', x0, y0), pt('Left middle', x0, ym), pt('Left back', x0, y1), pt('Right front', x1, y0), pt('Right middle', x1, ym), pt('Right back', x1, y1), pt('Centre', xm, ym)];
+ // Three knobs down each side. The centre is not a knob: it moves whenever any knob
+ // turns, so it can't be the reference (that made "Measure all" undo the work).
+ if (layout === 'sides6') {
+  const k = isN4Max(axisMax) ? N4MAX_KNOBS : { left: x0, right: x1, front: y0, middle: ym, back: y1 };
+  return [pt('Left front', k.left, k.front), pt('Left middle', k.left, k.middle), pt('Left back', k.left, k.back), pt('Right front', k.right, k.front), pt('Right middle', k.right, k.middle), pt('Right back', k.right, k.back)];
+ }
  if (layout === 'corners6') return [pt('Front left', x0, y0), pt('Front middle', xm, y0), pt('Front right', x1, y0), pt('Back right', x1, y1), pt('Back middle', xm, y1), pt('Back left', x0, y1)];
  if (layout === 'grid9') return [...corners, pt('Front middle', xm, y0), pt('Right middle', x1, ym), pt('Back middle', xm, y1), pt('Left middle', x0, ym), pt('Centre', xm, ym)];
  return corners;
@@ -84,11 +96,14 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
   const c = saved[printerId] || {};
   const layout = ['sides6', 'corners4', 'corners6', 'grid9', 'custom'].includes(c.layout) ? c.layout : 'sides6';
   const points = layout === 'custom' && Array.isArray(c.points) && c.points.length >= 3 ? c.points
-   : setup ? layoutPoints(layout, setup.min, setup.max) : (c.points || []);
+   : setup ? layoutPoints(layout, setup.min, setup.max, setup.axisMax) : (c.points || []);
   return {
    layout, points,
    // Default reference: the centre for the side layout, else the first knob
-   reference: Math.min(Math.max(0, c.reference != null ? Number(c.reference) || 0 : layout === 'sides6' ? points.findIndex(x => x.name === 'Centre') : 0), Math.max(0, points.length - 1)),
+   // Reference is always a real knob; Left front by default, like Klipper's screw1
+   reference: Math.min(Math.max(0, c.reference != null && c.refVersion === 2 ? Number(c.reference) || 0 : 0), Math.max(0, points.length - 1)),
+   // Which way a clockwise turn moves the bed here: learnt once at the printer
+   cwRaises: typeof c.cwRaises === 'boolean' ? c.cwRaises : null,
    thread: THREADS[c.thread] ? c.thread : 'M4',
    tolerance: [0.02, 0.03, 0.05, 0.1].includes(Number(c.tolerance)) ? Number(c.tolerance) : LEVEL_DEFAULTS.tolerance
   };
@@ -181,7 +196,18 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
      const i = s.live;
      s.message = `Live at ${s.config.points[i].name}: turn the knob, the reading updates every few seconds`;
      s.probing = i;
-     try { record(s, i, await probeAt(s, p, i, true)); s.error = null; }
+     try {
+      s.liveCount = (s.liveCount || 0) + 1;
+      const r = s.config.reference;
+      if (r !== i && s.liveCount % 6 === 0) {
+       s.message = `Re-checking ${s.config.points[r].name} (the reference)…`;
+       s.probing = r;
+       record(s, r, await probeAt(s, p, r, false));
+       s.probing = i;
+       s.message = `Live at ${s.config.points[i].name}: turn the knob, the reading updates every few seconds`;
+      }
+      record(s, i, await probeAt(s, p, i, true)); s.error = null;
+     }
      catch (e) {
       // A knob turned too far can make the probe trigger early: show it and keep going
       if (/prior to movement|No trigger/i.test(e.message)) { s.error = e.message + '. Turn the knob back a little.'; s.parkedAt = null; await gcode(p, `G1 Z${LEVEL_DEFAULTS.travelZ} F600`).catch(() => {}); await sleep(1500); }
@@ -224,7 +250,8 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
    return { session: null, config: configFor(printerId, setup), area: setup ? { min: setup.min, max: setup.max } : null, offset: setup?.offset, setupError };
   },
   saveConfig(printerId, body) {
-   if (this.isActive(printerId)) throw Error('Finish levelling before changing the knob layout');
+   const onlyDirection = Object.keys(body || {}).every(k => k === 'cwRaises');
+   if (this.isActive(printerId) && !onlyDirection) throw Error('Finish levelling before changing the knob layout');
    const c = { ...(saved[printerId] || {}) };
    if (['sides6', 'corners4', 'corners6', 'grid9', 'custom'].includes(body.layout)) { if (body.layout !== c.layout) delete c.reference; c.layout = body.layout; }
    if (Array.isArray(body.points)) {
@@ -233,11 +260,15 @@ export function createLevelling({ file, getPrinter, getCurrent, isBusy, onEvent 
     if (pts.length < 3) throw Error('Add at least three knobs');
     c.points = pts; c.layout = 'custom';
    }
-   if (body.reference != null) c.reference = Number(body.reference) || 0;
+   if (body.reference != null) { c.reference = Number(body.reference) || 0; c.refVersion = 2; }
+   if (typeof body.cwRaises === 'boolean') c.cwRaises = body.cwRaises;
+   if (body.cwRaises === null) delete c.cwRaises;
    if (THREADS[body.thread]) c.thread = body.thread;
    if (body.tolerance != null) c.tolerance = Number(body.tolerance);
    saved[printerId] = c; save();
-   return configFor(printerId, null);
+   const live = sessions.get(printerId);
+   if (live && !live.endedAt && 'cwRaises' in (body || {})) live.config.cwRaises = typeof c.cwRaises === 'boolean' ? c.cwRaises : null;
+   return configFor(printerId, live?.setup || null);
   },
   async start(printerId, { heatBed }, user) {
    const p = getPrinter(printerId);

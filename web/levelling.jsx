@@ -14,8 +14,10 @@ function turnsText(t){
  const n=(whole?String(whole):'')+frac;
  return `about ${n} turn${e>8?'s':''}`;
 }
+// "Raise" / "Lower" as a turn direction, once the printer has learnt which way raises
+const turnWord=(action,cwRaises)=>cwRaises==null?null:((action==='raise')===cwRaises?'clockwise':'anticlockwise');
 const ago=iso=>{if(!iso)return '';const s=Math.round((Date.now()-Date.parse(iso))/1000);return s<2?'just now':s+' s ago'};
-const LAYOUTS=[['sides6','3 left + 3 right, level to centre (Neptune 4 Max)'],['corners4','4 corners'],['corners6','6 knobs (corners + middle of front and back)'],['grid9','9 knobs (3 × 3)']];
+const LAYOUTS=[['sides6','3 left + 3 right (Neptune 4 Max knob spots)'],['corners4','4 corners'],['corners6','6 knobs (corners + middle of front and back)'],['grid9','9 knobs (3 × 3)']];
 
 export function LiveLevelling({p,canControl}){
  const [info,setInfo]=useState(null);
@@ -96,21 +98,31 @@ export function LiveLevelling({p,canControl}){
   {err&&<div className="ftNotice is-error" role="alert">{err}</div>}
   {s.error&&<div className="ftNotice is-error" role="alert">{s.error}</div>}
 
-  {live&&<LivePanel pt={live} refName={ref.name} tol={tol} thread={s.config.thread} refZ={ref.z} onStop={()=>post('live',{index:null},'live')} onNext={next} canControl={canControl}/>}
+  {live&&<LivePanel pt={live} refName={ref.name} tol={tol} thread={s.config.thread} refZ={ref.z} cwRaises={s.config.cwRaises} onLearn={v=>saveConfig({cwRaises:v})} onStop={()=>post('live',{index:null},'live')} onNext={next} canControl={canControl}/>}
 
   {s.round>0&&!live&&s.state==='ready'&&<div className={'lvlSummary'+(done?' is-done':'')}>
-   {done?<><Check size={16}/><span><strong>All knobs are within ±{tol} mm of {ref.name}.</strong> Measure all again to confirm, then Finish.</span></>
+   {done?<><Check size={16}/><span><strong>All knobs are within ±{tol} mm of {ref.name}.</strong> Turning one knob nudges the others a little, so press <b>Measure all again</b>. When a full round stays green, Finish.</span></>
     :<><Crosshair size={16}/><span>Pick a knob that isn't green to adjust it live.</span>{canControl&&<button className="ftBtn small primary" onClick={next}>Start with the first one <ChevronRight size={13}/></button>}</>}
   </div>}
 
-  <BedMap points={s.points.map((x,i)=>({...x,isRef:i===s.config.reference,isLive:i===s.live}))} area={s.area} tol={tol}
+  <BedMap points={s.points.map((x,i)=>({...x,isRef:i===s.config.reference,isLive:i===s.live}))} area={s.area} tol={tol} cwRaises={s.config.cwRaises}
    onPick={canControl&&['ready','live'].includes(s.state)?i=>post('live',{index:i},'live'):null}/>
   <p className="ftFoot">Numbers are each knob's height against <b>{ref.name}</b> (the reference). Plus means higher, minus means lower. Turn counts assume {s.config.thread} knobs ({s.config.thread==='M3'?0.5:s.config.thread==='M5'?0.8:0.7} mm per turn).</p>
  </div>;
 }
 
-function LivePanel({pt,refName,tol,thread,refZ,onStop,onNext,canControl}){
+function LivePanel({pt,refName,tol,thread,refZ,cwRaises,onLearn,onStop,onNext,canControl}){
  const d=pt.diff;
+ // Teach the turn direction: note the height, the user turns clockwise ¼, we read again
+ const [teach,setTeach]=useState(null); // {z0, phase:'turn'|'wait', doneAt}
+ useEffect(()=>{
+  if(teach?.phase!=='wait'||pt.z==null||!pt.at||Date.parse(pt.at)<teach.doneAt+500)return;
+  const change=pt.z-teach.z0;
+  if(Math.abs(change)<0.04){setTeach({...teach,phase:'small'});return}
+  // probe Z is the bed height under the probe: bigger = bed came up
+  onLearn(change>0);setTeach({phase:'learnt',raised:change>0});
+ },[pt.at]);
+ const dir=turnWord(d>0?'lower':'raise',cwRaises);
  const state=d==null?'wait':Math.abs(d)<=tol?'ok':Math.abs(d)<=tol*3?'near':'far';
  const range=Math.max(0.3,Math.min(1,Math.abs(d||0)*1.3));
  const pos=d==null?50:50+Math.max(-1,Math.min(1,d/range))*50;
@@ -121,8 +133,8 @@ function LivePanel({pt,refName,tol,thread,refZ,onStop,onNext,canControl}){
    <div className="lvlBig">{fmt(d)}<small>mm</small></div>
    <div className="lvlAdvice">
     <span>{state==='wait'?'Measuring…':state==='ok'?<><Check size={16}/> Level with {refName}. Move on to the next knob.</>
-     :d>0?<><ArrowDown size={16}/> Too high: lower this corner by {Math.abs(d).toFixed(2)} mm, {turnsText(pt.turns)}</>
-     :<><ArrowUp size={16}/> Too low: raise this corner by {Math.abs(d).toFixed(2)} mm, {turnsText(pt.turns)}</>}</span>
+     :d>0?<><ArrowDown size={16}/> Too high: lower this knob by {Math.abs(d).toFixed(2)} mm, {turnsText(pt.turns)}{dir&&<b> {dir}</b>}</>
+     :<><ArrowUp size={16}/> Too low: raise this knob by {Math.abs(d).toFixed(2)} mm, {turnsText(pt.turns)}{dir&&<b> {dir}</b>}</>}</span>
     <small>Turn the knob a little, then wait for the next reading. If the number grows, turn the other way.</small>
    </div>
   </div>
@@ -133,6 +145,15 @@ function LivePanel({pt,refName,tol,thread,refZ,onStop,onNext,canControl}){
    <span className="lvlGaugeLbl l">−{range.toFixed(2)}</span><span className="lvlGaugeLbl c">0</span><span className="lvlGaugeLbl r">+{range.toFixed(2)}</span>
   </div>
   {hist.length>1&&<Spark values={hist} tol={tol}/>}
+  {canControl&&<div className="lvlTeach">
+   {!teach&&(cwRaises==null
+    ?<><span>Which way does a clockwise turn move this bed? Teach it once and every tip says clockwise or anticlockwise.</span><button className="ftBtn small" disabled={pt.z==null} onClick={()=>setTeach({z0:pt.z,phase:'turn'})}>Teach turn direction</button></>
+    :<><span>Clockwise <b>{cwRaises?'raises':'lowers'}</b> the bed on this printer (as you see the knob while turning it).</span><button className="ftBtn small" onClick={()=>setTeach({z0:pt.z,phase:'turn'})}>Teach again</button></>)}
+   {teach?.phase==='turn'&&<><span><b>Turn this knob clockwise about ¼ turn</b>, as you see it while turning, then press Done.</span><button className="ftBtn small primary" onClick={()=>setTeach({...teach,phase:'wait',doneAt:Date.now()})}>Done turning</button><button className="ftBtn small" onClick={()=>setTeach(null)}>Cancel</button></>}
+   {teach?.phase==='wait'&&<span><RefreshCw size={13} className="spin"/> Measuring the change…</span>}
+   {teach?.phase==='small'&&<><span>The bed hardly moved. Turn it a bit more clockwise and press Done again.</span><button className="ftBtn small primary" onClick={()=>setTeach({...teach,phase:'wait',doneAt:Date.now()})}>Done turning</button><button className="ftBtn small" onClick={()=>setTeach(null)}>Cancel</button></>}
+   {teach?.phase==='learnt'&&<><span><Check size={14}/> Learnt: clockwise <b>{teach.raised?'raises':'lowers'}</b> the bed. Tips now say which way to turn. Turn this knob back to level it.</span><button className="ftBtn small" onClick={()=>setTeach(null)}>OK</button></>}
+  </div>}
   {canControl&&<div className="ftActions">
    <button className="ftBtn small" onClick={onStop}>Stop live</button>
    <button className="ftBtn small primary" onClick={onNext}>Next knob <ChevronRight size={13}/></button>
@@ -155,7 +176,7 @@ function Spark({values,tol}){
 }
 
 // Top view of the bed: back at the top, front at the bottom
-function BedMap({points,area,tol,onPick,preview}){
+function BedMap({points,area,tol,onPick,preview,cwRaises}){
  if(!area)return null;
  const [x0,y0]=area.min,[x1,y1]=area.max;
  const px=x=>16+((x-x0)/Math.max(1,x1-x0))*68, py=y=>84-((y-y0)/Math.max(1,y1-y0))*68;
@@ -169,7 +190,7 @@ function BedMap({points,area,tol,onPick,preview}){
     <strong>{pt.name}</strong>
     {preview?<small>{pt.isRef?'Reference':`${pt.x}, ${pt.y}`}</small>
      :pt.isRef?<small>Reference</small>
-     :<><span className="lvlKnobVal">{fmt(pt.diff)}</span><small>{pt.action==='ok'?'Level':pt.action==='lower'?`Lower · ${turnsText(pt.turns)}`:pt.action==='raise'?`Raise · ${turnsText(pt.turns)}`:'Waiting'}</small></>}
+     :<><span className="lvlKnobVal">{fmt(pt.diff)}</span><small>{pt.action==='ok'?'Level':pt.action==='lower'||pt.action==='raise'?`${pt.action==='lower'?'Lower':'Raise'} · ${turnsText(pt.turns)}${turnWord(pt.action,cwRaises)?' '+turnWord(pt.action,cwRaises):''}`:'Waiting'}</small></>}
    </Tag>;
   })}
  </div>;

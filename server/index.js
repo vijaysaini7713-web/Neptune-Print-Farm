@@ -413,6 +413,18 @@ function trackSpool(p,next,latestJob){
  const sp=spools[p.id];
  if(!sp)return;
  const active=['printing','paused','runout'].includes(next.status)&&next.file;
+ // An empty spool (after a runout) that is no longer in a runout pause: if the
+ // sensor sees filament again, or a print is running, a new spool went in. Before,
+ // a runout followed by a cancel left the spool 'Empty' for good.
+ if(sp.empty&&!runoutState[p.id]){
+  const sensorLoaded=Array.isArray(next.filamentSensors)&&next.filamentSensors.length>0&&next.filamentDetected===true;
+  const printingAgain=next.status==='printing'&&next.filamentDetected!==false;
+  if(sensorLoaded||printingAgain){
+   const n=loadSpool(p.id,{source:'reload'});
+   record(p.id,'command',`${p.name}: New filament detected — ${n.capacityG>=1000?n.capacityG/1000+' kg':n.capacityG+' g'} spool counted`);
+   return;
+  }
+ }
  // Follow the job by file name and the live filament counter from print_stats.
  // (Earlier this keyed on the history job id, which disappears whenever the
  // history request times out - every flip re-added the whole job.)
